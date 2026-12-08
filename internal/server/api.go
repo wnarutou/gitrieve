@@ -504,21 +504,6 @@ func selectBulkEligible(snapshot []RepositoryOverview, selector BulkJobSelector)
 	return eligible
 }
 
-func (a *API) currentRepositorySnapshot(ctx context.Context, now time.Time) ([]RepositoryOverview, error) {
-	stats, err := a.db.RepositoryRunStats(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var repos []typedef.Repository
-	var overdueGrace, stuckThreshold time.Duration
-	if cfg := a.configSnapshot(); cfg != nil {
-		repos = cfg.Repository
-		overdueGrace = cfg.SyncOverdueGrace
-		stuckThreshold = cfg.SyncStuckThreshold
-	}
-	return buildRepositorySnapshot(repos, stats, now, overdueGrace, stuckThreshold), nil
-}
-
 func (a *API) bulkRepositoryEligible(ctx context.Context, runtime *executor.RuntimeConfigSnapshot, repositoryKey string, selector BulkJobSelector, now time.Time) (bool, error) {
 	repository, found := runtime.Repository(repositoryKey)
 	if !found {
@@ -872,33 +857,56 @@ func (a *API) GetRepositories(c *gin.Context) {
 		return
 	}
 
-	snapshot, err := a.currentRepositorySnapshot(c.Request.Context(), now)
+	result, err := a.repositoryPage(c.Request.Context(), filter, page, limit, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Code: 500, Message: "Failed to query repository stats: " + err.Error()})
 		return
 	}
-	matched := searchRepositorySnapshot(snapshot, filter.Search)
-	summary := summarizeRepositorySnapshot(matched)
-	filtered := filterRepositorySnapshot(matched, filter)
-	sortRepositorySnapshot(filtered, filter.Sort, filter.Direction)
+	c.JSON(http.StatusOK, Response{Code: 200, Data: result})
+}
 
-	total := len(filtered)
-	start := total
-	if page <= 1+total/limit {
-		start = (page - 1) * limit
-	}
-	end := start + limit
-	if end > total {
-		end = total
+func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter, page, limit int, now time.Time) (ListRepositoriesResponse, error) {
+	var repos []typedef.Repository
+	var overdueGrace, stuckThreshold time.Duration
+	if cfg := a.configSnapshot(); cfg != nil {
+		repos = cfg.Repository
+		overdueGrace = cfg.SyncOverdueGrace
+		stuckThreshold = cfg.SyncStuckThreshold
 	}
 
-	c.JSON(http.StatusOK, Response{Code: 200, Data: ListRepositoriesResponse{
-		Repositories: filtered[start:end],
-		Summary:      summary,
-		Total:        total,
-		Page:         page,
-		Limit:        limit,
-	}})
+	result := ListRepositoriesResponse{Page: page, Limit: limit}
+	err := a.db.ReadRepositoryRuns(ctx, func(reader *db.RepositoryRunReader) error {
+		stats, err := reader.Latest(ctx)
+		if err != nil {
+			return err
+		}
+		snapshot := buildRepositorySnapshot(repos, stats, now, overdueGrace, stuckThreshold)
+		matched := searchRepositorySnapshot(snapshot, filter.Search)
+		result.Summary = summarizeRepositorySnapshot(matched)
+		filtered := filterRepositorySnapshot(matched, filter)
+		sortRepositorySnapshot(filtered, filter.Sort, filter.Direction)
+
+		result.Total = len(filtered)
+		start := result.Total
+		if page <= 1+result.Total/limit {
+			start = (page - 1) * limit
+		}
+		result.Repositories = filtered[start:min(start+limit, result.Total)]
+		for i := range result.Repositories {
+			repo := &result.Repositories[i]
+			if repo.LastAttemptTime == nil {
+				continue // no matching executions in this read snapshot
+			}
+			group := repo.GetType() == typedef.TypeOrg || repo.GetType() == typedef.TypeUser
+			total, success, failed, err := reader.Counts(ctx, repo.Key(), group)
+			if err != nil {
+				return err
+			}
+			repo.TotalRuns, repo.SuccessRuns, repo.FailedRuns = total, success, failed
+		}
+		return nil
+	})
+	return result, err
 }
 
 func parseRepositoryHealthQuery(c *gin.Context) (RepositoryHealthFilter, int, int, error) {

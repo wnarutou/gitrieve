@@ -249,7 +249,28 @@ func (d *DB) ActiveExecutionExists(ctx context.Context, repoKey string) (bool, e
 	return exists, nil
 }
 
-const repositoryRunStatsQuery = `
+const repositoryLatestRunColumns = `
+	SELECT latest.id, latest.repo_key, latest.start_time, latest.end_time,
+	       latest.status, latest.error_message,
+	       (
+		       SELECT successful.end_time
+		       FROM executions AS successful INDEXED BY idx_executions_repo_status_end
+		       WHERE successful.repo_key = keys.repo_key
+		         AND successful.status = 'completed'
+		       ORDER BY successful.end_time DESC
+		       LIMIT 1
+	       ) AS last_success`
+
+const repositoryLatestRunJoin = `
+	JOIN executions AS latest ON latest.id = (
+		SELECT recent.id
+		FROM executions AS recent INDEXED BY idx_executions_repo_start
+		WHERE recent.repo_key = keys.repo_key
+		ORDER BY recent.start_time DESC, recent.id DESC
+		LIMIT 1
+	)`
+
+const repositoryFullRunStatsQuery = `
 	WITH totals AS (
 		SELECT repo_key,
 		       COUNT(*) AS total_runs,
@@ -258,31 +279,95 @@ const repositoryRunStatsQuery = `
 		FROM executions INDEXED BY idx_executions_repo_status_end
 		WHERE repo_key <> ''
 		GROUP BY repo_key
-	)
-	SELECT latest.id, latest.repo_key, latest.start_time, latest.end_time,
-	       latest.status, latest.error_message,
-	       (
-		       SELECT successful.end_time
-		       FROM executions AS successful INDEXED BY idx_executions_repo_status_end
-		       WHERE successful.repo_key = totals.repo_key
-		         AND successful.status = 'completed'
-		       ORDER BY successful.end_time DESC
-		       LIMIT 1
-	       ) AS last_success,
-	       totals.total_runs, totals.success_runs, totals.failed_runs
-	FROM totals
-	JOIN executions AS latest ON latest.id = (
-		SELECT recent.id
-		FROM executions AS recent INDEXED BY idx_executions_repo_start
-		WHERE recent.repo_key = totals.repo_key
-		ORDER BY recent.start_time DESC, recent.id DESC
-		LIMIT 1
-	)`
+	)` + repositoryLatestRunColumns + `,
+	       keys.total_runs, keys.success_runs, keys.failed_runs
+	FROM totals AS keys` + repositoryLatestRunJoin
+
+// Seek directly to the next distinct key instead of using DISTINCT or GROUP BY,
+// which would visit every historical index entry. The NULL seed/terminator is
+// excluded, as are executions with an empty key (e.g. a backup restore).
+const repositoryRunStatsQuery = `
+	WITH RECURSIVE repo_keys(repo_key) AS (
+		SELECT (
+			SELECT first_key.repo_key
+			FROM executions AS first_key INDEXED BY idx_executions_repo_start
+			WHERE first_key.repo_key > ''
+			ORDER BY first_key.repo_key
+			LIMIT 1
+		)
+		UNION ALL
+		SELECT (
+			SELECT next_key.repo_key
+			FROM executions AS next_key INDEXED BY idx_executions_repo_start
+			WHERE next_key.repo_key > previous.repo_key
+			ORDER BY next_key.repo_key
+			LIMIT 1
+		)
+		FROM repo_keys AS previous
+		WHERE previous.repo_key IS NOT NULL
+	)` + repositoryLatestRunColumns + `, 0, 0, 0
+	FROM repo_keys AS keys` + repositoryLatestRunJoin + `
+	WHERE keys.repo_key IS NOT NULL`
 
 // RepositoryRunStats loads the latest execution and cumulative outcome counts
 // for every repository key in one indexed query.
 func (d *DB) RepositoryRunStats(ctx context.Context) (map[string]RepositoryRunStats, error) {
-	rows, err := d.QueryContext(ctx, repositoryRunStatsQuery)
+	return queryRepositoryRunStats(ctx, d, repositoryFullRunStatsQuery)
+}
+
+// RepositoryRunReader loads overview facts and page counts from one snapshot.
+// It is only valid during the callback passed to ReadRepositoryRuns.
+type RepositoryRunReader struct {
+	tx *sql.Tx
+}
+
+func (d *DB) ReadRepositoryRuns(ctx context.Context, read func(*RepositoryRunReader) error) error {
+	tx, err := d.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("begin repository overview read: %w", err)
+	}
+	defer tx.Rollback()
+	if err := read(&RepositoryRunReader{tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Latest loads the fields needed for global health, filters and sorting,
+// leaving cumulative counts unset.
+func (r *RepositoryRunReader) Latest(ctx context.Context) (map[string]RepositoryRunStats, error) {
+	return queryRepositoryRunStats(ctx, r.tx, repositoryRunStatsQuery)
+}
+
+func (r *RepositoryRunReader) Counts(ctx context.Context, key string, descendants bool) (total, success, failed int64, err error) {
+	if key == "" {
+		return 0, 0, 0, nil
+	}
+	query, args := repositoryRunCountsQuery(key, descendants)
+	err = r.tx.QueryRowContext(ctx, query, args...).Scan(&total, &success, &failed)
+	if err != nil {
+		err = fmt.Errorf("query repository run counts for %q: %w", key, err)
+	}
+	return
+}
+
+func repositoryRunCountsQuery(key string, descendants bool) (string, []any) {
+	const counts = `
+		SELECT COUNT(*),
+		       COUNT(*) FILTER (WHERE status = 'completed'),
+		       COUNT(*) FILTER (WHERE status = 'failed')
+		FROM executions AS history INDEXED BY idx_executions_repo_status_end`
+	if descendants {
+		// In the repo_key index's binary ordering, "0" immediately follows "/".
+		return counts + ` WHERE repo_key >= ? AND repo_key < ?`, []any{key + "/", key + "0"}
+	}
+	return counts + ` WHERE repo_key = ?`, []any{key}
+}
+
+func queryRepositoryRunStats(ctx context.Context, source interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, query string) (map[string]RepositoryRunStats, error) {
+	rows, err := source.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("query repository run stats: %w", err)
 	}

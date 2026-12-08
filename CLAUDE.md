@@ -63,11 +63,12 @@ not guarded. Lock files are never deleted.
 ### Server repository sync health
 
 `executions` remains the historical source of truth; do not add a materialized
-repository-state table without a separate design. `internal/db.RepositoryRunStats`
-uses `idx_executions_repo_start` for each latest attempt and
-`idx_executions_repo_status_end` for counts and latest success. Preserve those
-access paths and the 6,000 repositories x 100 executions benchmark when changing
-the overview query.
+repository-state table without a separate design. The Repositories list uses
+`idx_executions_repo_start` to seek to each distinct key and its latest attempt,
+and `idx_executions_repo_status_end` for latest success. Only the visible page
+loads cumulative counts, using the same read snapshot and the latter index.
+Keep the list free of a full history scan and preserve the 6,000 repositories x
+100 executions benchmarks when changing the overview query.
 
 Server cron, `POST /api/jobs`, and `POST /api/jobs/bulk` all enqueue through the
 same `Executor`. `cocurrencyNum` (intentional legacy spelling) caps actual

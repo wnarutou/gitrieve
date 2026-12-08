@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -101,8 +102,16 @@ func insertRepositoryBenchmarkHistory(
 }
 
 func BenchmarkGetRepositories6000(b *testing.B) {
+	benchmarkGetRepositories6000(b, ":memory:")
+}
+
+func BenchmarkGetRepositories6000File(b *testing.B) {
+	benchmarkGetRepositories6000(b, filepath.Join(b.TempDir(), "overview.db"))
+}
+
+func benchmarkGetRepositories6000(b *testing.B, path string) {
 	b.StopTimer()
-	testDB, err := db.Initialize(":memory:")
+	testDB, err := db.Initialize(path)
 	if err != nil {
 		b.Fatal(err)
 	}

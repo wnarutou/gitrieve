@@ -90,12 +90,91 @@ func TestFileDBWaitingWriteHonorsContext(t *testing.T) {
 	require.Equal(t, ComponentPending, components[0].Status)
 }
 
-func TestRepositoryExecutionLookupPlansUseRepositoryIndexes(t *testing.T) {
+func TestRepositoryOverviewSeeksPastEachRepositoryHistory(t *testing.T) {
 	testDB, err := Initialize(":memory:")
 	require.NoError(t, err)
 	defer testDB.Close()
 
 	details := repositoryQueryPlanDetails(t, testDB, repositoryRunStatsQuery)
+	plan := strings.Join(details, "\n")
+	require.NotContains(t, plan, "SCAN executions", "loading overview health must not scan all executions:\n%s", plan)
+	require.True(t, queryPlanHasKeyedSearch(
+		details, "next_key", "idx_executions_repo_start", "repo_key>?",
+	), plan)
+	require.True(t, queryPlanHasKeyedSearch(
+		details, "recent", "idx_executions_repo_start", "repo_key=?",
+	), plan)
+	require.True(t, queryPlanHasKeyedSearch(
+		details, "successful", "idx_executions_repo_status_end", "repo_key=?", "status=?",
+	), plan)
+}
+
+func TestRepositoryOverviewCountsUseOnlyPageKeyOrMemberRange(t *testing.T) {
+	testDB, err := Initialize(":memory:")
+	require.NoError(t, err)
+	defer testDB.Close()
+
+	const key = "github.com/acme"
+	for _, tc := range []struct {
+		descendants bool
+		terms       []string
+	}{
+		{false, []string{"repo_key=?"}},
+		{true, []string{"repo_key>?", "repo_key<?"}},
+	} {
+		query, args := repositoryRunCountsQuery(key, tc.descendants)
+		details := repositoryQueryPlanDetails(t, testDB, query, args...)
+		require.True(t, queryPlanHasKeyedSearch(
+			details, "history", "idx_executions_repo_status_end", tc.terms...,
+		), strings.Join(details, "\n"))
+	}
+}
+
+func TestRepositoryOverviewKeepsHealthAndPageCountsInOneReadSnapshot(t *testing.T) {
+	testDB, err := Initialize(filepath.Join(t.TempDir(), "overview.db"))
+	require.NoError(t, err)
+	defer testDB.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const key = "github.com/acme/project"
+	insertRepositoryRun(t, testDB, "first", key, now, &now, "completed", nil)
+	insertRepositoryRun(t, testDB, "maintenance", "", now, &now, "failed", nil)
+
+	err = testDB.ReadRepositoryRuns(ctx, func(reader *RepositoryRunReader) error {
+		stats, err := reader.Latest(ctx)
+		require.NoError(t, err)
+		require.Len(t, stats, 1)
+		require.Equal(t, "first", stats[key].LatestExecutionID)
+		require.NotNil(t, stats[key].LastSuccess)
+		require.Zero(t, stats[key].TotalRuns, "latest lookup must not compute cumulative counts")
+
+		later := now.Add(time.Minute)
+		insertRepositoryRun(t, testDB, "next", key, later, &later, "failed", nil)
+		total, success, failed, err := reader.Counts(ctx, key, false)
+		require.NoError(t, err)
+		require.Equal(t, [3]int64{1, 1, 0}, [3]int64{total, success, failed})
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = testDB.ReadRepositoryRuns(ctx, func(reader *RepositoryRunReader) error {
+		stats, err := reader.Latest(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "next", stats[key].LatestExecutionID)
+		total, success, failed, err := reader.Counts(ctx, key, false)
+		require.NoError(t, err)
+		require.Equal(t, [3]int64{2, 1, 1}, [3]int64{total, success, failed})
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestRepositoryExecutionLookupPlansUseRepositoryIndexes(t *testing.T) {
+	testDB, err := Initialize(":memory:")
+	require.NoError(t, err)
+	defer testDB.Close()
+
+	details := repositoryQueryPlanDetails(t, testDB, repositoryFullRunStatsQuery)
 	plan := strings.Join(details, "\n")
 	require.True(t, queryPlanHasKeyedSearch(
 		details, "recent", "idx_executions_repo_start", "repo_key=?",
@@ -105,12 +184,12 @@ func TestRepositoryExecutionLookupPlansUseRepositoryIndexes(t *testing.T) {
 	), plan)
 
 	queryWithoutSuccessfulIndex := strings.Replace(
-		repositoryRunStatsQuery,
+		repositoryFullRunStatsQuery,
 		"FROM executions AS successful INDEXED BY idx_executions_repo_status_end",
 		"FROM executions AS successful NOT INDEXED",
 		1,
 	)
-	require.NotEqual(t, repositoryRunStatsQuery, queryWithoutSuccessfulIndex)
+	require.NotEqual(t, repositoryFullRunStatsQuery, queryWithoutSuccessfulIndex)
 	misleadingDetails := repositoryQueryPlanDetails(t, testDB, queryWithoutSuccessfulIndex)
 	require.Contains(t, strings.Join(misleadingDetails, "\n"), "idx_executions_repo_status_end",
 		"the totals scan should keep the old whole-plan assertion misleading")
@@ -119,9 +198,9 @@ func TestRepositoryExecutionLookupPlansUseRepositoryIndexes(t *testing.T) {
 	), strings.Join(misleadingDetails, "\n"))
 }
 
-func repositoryQueryPlanDetails(t *testing.T, testDB *DB, query string) []string {
+func repositoryQueryPlanDetails(t *testing.T, testDB *DB, query string, args ...any) []string {
 	t.Helper()
-	rows, err := testDB.Query("EXPLAIN QUERY PLAN " + query)
+	rows, err := testDB.Query("EXPLAIN QUERY PLAN "+query, args...)
 	require.NoError(t, err)
 	defer rows.Close()
 

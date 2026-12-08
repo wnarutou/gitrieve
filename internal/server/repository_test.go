@@ -711,24 +711,31 @@ func TestGetRepositoriesOrgPrefixAggregation(t *testing.T) {
 		SuccessRuns int64      `json:"success_runs"`
 		FailedRuns  int64      `json:"failed_runs"`
 	}
-	req, _ := http.NewRequest("GET", "/api/repositories", nil)
-	resp := httptest.NewRecorder()
-	s.ServeHTTP(resp, req)
-	var response struct {
-		Code int `json:"code"`
-		Data struct {
-			Repositories []repoView `json:"repositories"`
-		} `json:"data"`
+	getPage := func(query string) []repoView {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/repositories"+query, nil)
+		resp := httptest.NewRecorder()
+		s.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusOK, resp.Code)
+		var response struct {
+			Code int `json:"code"`
+			Data struct {
+				Repositories []repoView                     `json:"repositories"`
+				Summary      server.RepositoryHealthSummary `json:"summary"`
+				Total        int                            `json:"total"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &response))
+		require.Equal(t, 200, response.Code)
+		require.Equal(t, 2, response.Data.Total)
+		require.Equal(t, 2, response.Data.Summary.Total)
+		return response.Data.Repositories
 	}
-	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &response))
-	assert.Equal(t, 200, response.Code)
 
-	byName := map[string]repoView{}
-	for _, r := range response.Data.Repositories {
-		byName[r.Name] = r
-	}
-
-	acme := byName["acme"]
+	p1 := getPage("?sort=name&limit=1&page=1")
+	require.Len(t, p1, 1)
+	acme := p1[0]
+	assert.Equal(t, "acme", acme.Name)
 	assert.Equal(t, int64(2), acme.TotalRuns, "org aggregates its member repos only")
 	assert.Equal(t, int64(1), acme.SuccessRuns)
 	assert.Equal(t, int64(1), acme.FailedRuns)
@@ -738,6 +745,13 @@ func TestGetRepositoriesOrgPrefixAggregation(t *testing.T) {
 	// member's end time; the API convention is start_time-based).
 	assert.WithinDuration(t, now.Add(-2*time.Minute), *acme.LastRunTime, time.Second, "last_run must be the max of members")
 
-	solo := byName["solo"]
+	p2 := getPage("?sort=name&limit=1&page=2")
+	require.Len(t, p2, 1)
+	solo := p2[0]
+	assert.Equal(t, "solo", solo.Name)
 	assert.Equal(t, int64(1), solo.TotalRuns)
+
+	emptyPage := getPage("?sort=name&limit=1&page=3")
+	require.NotNil(t, emptyPage, "empty page must serialize as [] rather than null")
+	require.Empty(t, emptyPage)
 }
