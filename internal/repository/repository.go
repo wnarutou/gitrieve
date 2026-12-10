@@ -42,7 +42,8 @@ var newGithubClientWithContext = func(ctx context.Context) (contextualRepoLister
 
 func shouldLogCloneError(isWiki bool, err error) bool {
 	return !isWiki || !(errors.Is(err, transport.ErrAuthenticationRequired) ||
-		errors.Is(err, transport.ErrRepositoryNotFound))
+		errors.Is(err, transport.ErrRepositoryNotFound) ||
+		errors.Is(err, transport.ErrEmptyRemoteRepository))
 }
 
 func GetRepositories(name string) []typedef.Repository {

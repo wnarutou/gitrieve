@@ -33,7 +33,8 @@ func uninitializedPublicWiki(hasWiki, private bool, err error) bool {
 	// Only accept the transport error and its ordinary wrappers. Joined errors
 	// can also contain local cleanup failures that must still fail the job.
 	for err != nil {
-		if err == transport.ErrAuthenticationRequired || err == transport.ErrRepositoryNotFound {
+		switch err {
+		case transport.ErrAuthenticationRequired, transport.ErrRepositoryNotFound, transport.ErrEmptyRemoteRepository:
 			return true
 		}
 		err = errors.Unwrap(err)
