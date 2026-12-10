@@ -235,6 +235,13 @@ func TestWikiCloneRepositoryNotFoundIsReportedByWikiLayer(t *testing.T) {
 	require.True(t, shouldLogCloneError(true, context.DeadlineExceeded))
 }
 
+func TestEmptyRemoteCloneErrorIsOnlyDeferredForWiki(t *testing.T) {
+	err := fmt.Errorf("clone: %w", transport.ErrEmptyRemoteRepository)
+
+	require.False(t, shouldLogCloneError(true, err))
+	require.True(t, shouldLogCloneError(false, err))
+}
+
 func TestRestoreCacheForSyncRestoresCodeBeforeNetwork(t *testing.T) {
 	base := t.TempDir()
 	cwd := filepath.Join(base, "app")

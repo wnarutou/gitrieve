@@ -117,7 +117,7 @@ func TestSyncCompletesWhenPublicWikiIsEnabledButHasNoPages(t *testing.T) {
 	require.Contains(t, sink.logs, "info:Wiki for github.com/test/repo is enabled but has no pages")
 }
 
-func TestSyncHandlesMissingWikiFromGitHTTP(t *testing.T) {
+func TestSyncHandlesMissingOrEmptyWikiFromGitHTTP(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		private bool
@@ -126,8 +126,10 @@ func TestSyncHandlesMissingWikiFromGitHTTP(t *testing.T) {
 	}{
 		{name: "public missing wiki", status: http.StatusNotFound},
 		{name: "public uninitialized wiki", status: http.StatusUnauthorized},
+		{name: "public wiki with no refs", status: http.StatusOK},
 		{name: "private missing wiki", private: true, status: http.StatusNotFound, wantErr: transport.ErrRepositoryNotFound},
 		{name: "private authentication failure", private: true, status: http.StatusUnauthorized, wantErr: transport.ErrAuthenticationRequired},
+		{name: "private wiki with no refs", private: true, status: http.StatusOK, wantErr: transport.ErrEmptyRemoteRepository},
 		{name: "public permission failure", status: http.StatusForbidden, wantErr: transport.ErrAuthorizationFailed},
 		{name: "server failure", status: http.StatusInternalServerError},
 	} {
@@ -140,6 +142,7 @@ func TestSyncHandlesMissingWikiFromGitHTTP(t *testing.T) {
 			roundTripper := wikiRoundTripper(func(req *http.Request) (*http.Response, error) {
 				status := http.StatusOK
 				body := fmt.Sprintf(`{"has_wiki":true,"private":%t}`, tc.private)
+				header := make(http.Header)
 				switch req.URL.Host {
 				case "api.github.com":
 					require.Equal(t, "/repos/test/repo", req.URL.Path)
@@ -147,13 +150,18 @@ func TestSyncHandlesMissingWikiFromGitHTTP(t *testing.T) {
 					require.Equal(t, "/test/repo.wiki/info/refs", req.URL.Path)
 					status = tc.status
 					body = "Repository not found"
+					if status == http.StatusOK {
+						header.Set("Content-Type", "application/x-git-upload-pack-advertisement")
+						// Smart HTTP service announcement followed by no advertised refs.
+						body = "001e# service=git-upload-pack\n00000000"
+					}
 				default:
 					t.Fatalf("unexpected request: %s", req.URL)
 				}
 				return &http.Response{
 					StatusCode: status,
 					Body:       io.NopCloser(strings.NewReader(body)),
-					Header:     make(http.Header),
+					Header:     header,
 					Request:    req,
 				}, nil
 			})
@@ -200,7 +208,7 @@ func TestUninitializedWikiDoesNotHidePrivateRepositoryAuthenticationFailure(t *t
 }
 
 func TestUninitializedWikiDoesNotHideJoinedCleanupFailure(t *testing.T) {
-	for _, transportErr := range []error{transport.ErrRepositoryNotFound, transport.ErrAuthenticationRequired} {
+	for _, transportErr := range []error{transport.ErrRepositoryNotFound, transport.ErrAuthenticationRequired, transport.ErrEmptyRemoteRepository} {
 		t.Run(transportErr.Error(), func(t *testing.T) {
 			err := fmt.Errorf("clone wiki: %w", errors.Join(transportErr, errors.New("cleanup failed")))
 			require.False(t, uninitializedPublicWiki(true, false, err))
