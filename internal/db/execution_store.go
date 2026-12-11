@@ -322,15 +322,9 @@ type RepositoryRunReader struct {
 }
 
 func (d *DB) ReadRepositoryRuns(ctx context.Context, read func(*RepositoryRunReader) error) error {
-	tx, err := d.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return fmt.Errorf("begin repository overview read: %w", err)
-	}
-	defer tx.Rollback()
-	if err := read(&RepositoryRunReader{tx: tx}); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return d.ReadSnapshot(ctx, func(tx *sql.Tx) error {
+		return read(&RepositoryRunReader{tx: tx})
+	})
 }
 
 // Latest loads the fields needed for global health, filters and sorting,

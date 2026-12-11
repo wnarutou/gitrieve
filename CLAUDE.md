@@ -62,13 +62,12 @@ not guarded. Lock files are never deleted.
 
 ### Server repository sync health
 
-`executions` remains the historical source of truth; do not add a materialized
-repository-state table without a separate design. The Repositories list uses
-`idx_executions_repo_start` to seek to each distinct key and its latest attempt,
-and `idx_executions_repo_status_end` for latest success. Only the visible page
-loads cumulative counts, using the same read snapshot and the latter index.
-Keep the list free of a full history scan and preserve the 6,000 repositories x
-100 executions benchmarks when changing the overview query.
+`executions` remains the historical source of truth. The Repositories list
+reads the per-key terminal projection plus active executions from one read
+snapshot. Check the projection readiness marker in the same snapshot; during
+backfill or operator rollback use the historical indexed query and page counts.
+Do not cache time-dependent health. Keep the 6,000 repositories × 100 executions
+benchmarks and old/new response parity tests. See [database upgrade](docs/database-upgrade.md).
 
 Server cron, `POST /api/jobs`, and `POST /api/jobs/bulk` all enqueue through the
 same `Executor`. `cocurrencyNum` (intentional legacy spelling) caps actual

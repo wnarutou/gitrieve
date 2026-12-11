@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/robfig/cron/v3"
+
 	"github.com/wnarutou/gitrieve/internal/config"
 	"github.com/wnarutou/gitrieve/internal/db"
 	"github.com/wnarutou/gitrieve/internal/typedef"
@@ -29,49 +31,54 @@ func buildRepositorySnapshot(
 		repo := configured
 		repo.URL = repo.EffectiveURL()
 		runStats, hasRuns := repositoryStats(stats, repo)
-		overview := RepositoryOverview{
-			Repository:        repo,
-			TotalRuns:         runStats.TotalRuns,
-			SuccessRuns:       runStats.SuccessRuns,
-			FailedRuns:        runStats.FailedRuns,
-			LastStatus:        runStats.LatestStatus,
-			LatestExecutionID: runStats.LatestExecutionID,
-			LastErrorMessage:  runStats.LatestError,
-		}
-
-		if hasRuns {
-			attempt := runStats.LatestStart
-			overview.LastAttemptTime = &attempt
-			overview.LastRunTime = &attempt
-		}
-		if runStats.LastSuccess != nil {
-			success := *runStats.LastSuccess
-			overview.LastSuccessTime = &success
-		}
-		if duration := latestDuration(runStats, hasRuns, now); duration != nil {
-			overview.LastDurationSeconds = duration
-		}
-
 		schedule, scheduleErr := parseRepositorySchedule(repo.Cron)
-		if scheduleErr != nil {
-			overview.ScheduleError = scheduleErr.Error()
-		} else if schedule != nil {
-			next := schedule.Next(now)
-			overview.NextRunTime = &next
-		}
-
-		active := hasRuns && (runStats.LatestStatus == string(StatusPending) || runStats.LatestStatus == string(StatusRunning))
-		if active {
-			overview.Stuck = now.Sub(runStats.LatestStart) > stuckThreshold
-		}
-		if hasRuns && !active && schedule != nil {
-			lastAttemptInScheduleLocation := runStats.LatestStart.In(now.Location())
-			overview.Overdue = !schedule.Next(lastAttemptInScheduleLocation).After(now.Add(-overdueGrace))
-		}
-		overview.HealthStatus = repositoryHealthStatus(overview, hasRuns)
+		overview := repositoryOverviewAt(repo, runStats, hasRuns, schedule, scheduleErr, now, overdueGrace, stuckThreshold)
 		overviews = append(overviews, overview)
 	}
 	return overviews
+}
+
+func repositoryOverviewAt(repo typedef.Repository, runStats db.RepositoryRunStats, hasRuns bool, schedule cron.Schedule, scheduleErr error, now time.Time, overdueGrace, stuckThreshold time.Duration) RepositoryOverview {
+	overview := RepositoryOverview{
+		Repository:        repo,
+		TotalRuns:         runStats.TotalRuns,
+		SuccessRuns:       runStats.SuccessRuns,
+		FailedRuns:        runStats.FailedRuns,
+		LastStatus:        runStats.LatestStatus,
+		LatestExecutionID: runStats.LatestExecutionID,
+		LastErrorMessage:  runStats.LatestError,
+	}
+
+	if hasRuns {
+		attempt := runStats.LatestStart
+		overview.LastAttemptTime = &attempt
+		overview.LastRunTime = &attempt
+	}
+	if runStats.LastSuccess != nil {
+		success := *runStats.LastSuccess
+		overview.LastSuccessTime = &success
+	}
+	if duration := latestDuration(runStats, hasRuns, now); duration != nil {
+		overview.LastDurationSeconds = duration
+	}
+
+	if scheduleErr != nil {
+		overview.ScheduleError = scheduleErr.Error()
+	} else if schedule != nil {
+		next := schedule.Next(now)
+		overview.NextRunTime = &next
+	}
+
+	active := hasRuns && (runStats.LatestStatus == string(StatusPending) || runStats.LatestStatus == string(StatusRunning))
+	if active {
+		overview.Stuck = now.Sub(runStats.LatestStart) > stuckThreshold
+	}
+	if hasRuns && !active && schedule != nil {
+		lastAttemptInScheduleLocation := runStats.LatestStart.In(now.Location())
+		overview.Overdue = !schedule.Next(lastAttemptInScheduleLocation).After(now.Add(-overdueGrace))
+	}
+	overview.HealthStatus = repositoryHealthStatus(overview, hasRuns)
+	return overview
 }
 
 func repositoryStats(stats map[string]db.RepositoryRunStats, repo typedef.Repository) (db.RepositoryRunStats, bool) {
@@ -91,28 +98,32 @@ func repositoryStats(stats map[string]db.RepositoryRunStats, repo typedef.Reposi
 		if !strings.HasPrefix(memberKey, prefix) {
 			continue
 		}
-		aggregate.TotalRuns += member.TotalRuns
-		aggregate.SuccessRuns += member.SuccessRuns
-		aggregate.FailedRuns += member.FailedRuns
-		if member.LastSuccess != nil && (aggregate.LastSuccess == nil || member.LastSuccess.After(*aggregate.LastSuccess)) {
-			lastSuccess := *member.LastSuccess
-			aggregate.LastSuccess = &lastSuccess
-		}
-		if !found || member.LatestStart.After(aggregate.LatestStart) ||
-			(member.LatestStart.Equal(aggregate.LatestStart) && member.LatestExecutionID > aggregate.LatestExecutionID) {
-			aggregate.LatestExecutionID = member.LatestExecutionID
-			aggregate.LatestStatus = member.LatestStatus
-			aggregate.LatestStart = member.LatestStart
-			aggregate.LatestError = member.LatestError
-			aggregate.LatestEnd = nil
-			if member.LatestEnd != nil {
-				latestEnd := *member.LatestEnd
-				aggregate.LatestEnd = &latestEnd
-			}
-		}
+		mergeRepositoryMember(&aggregate, member, found)
 		found = true
 	}
 	return aggregate, found
+}
+
+func mergeRepositoryMember(aggregate *db.RepositoryRunStats, member db.RepositoryRunStats, found bool) {
+	aggregate.TotalRuns += member.TotalRuns
+	aggregate.SuccessRuns += member.SuccessRuns
+	aggregate.FailedRuns += member.FailedRuns
+	if member.LastSuccess != nil && (aggregate.LastSuccess == nil || member.LastSuccess.After(*aggregate.LastSuccess)) {
+		lastSuccess := *member.LastSuccess
+		aggregate.LastSuccess = &lastSuccess
+	}
+	if !found || member.LatestStart.After(aggregate.LatestStart) ||
+		(member.LatestStart.Equal(aggregate.LatestStart) && member.LatestExecutionID > aggregate.LatestExecutionID) {
+		aggregate.LatestExecutionID = member.LatestExecutionID
+		aggregate.LatestStatus = member.LatestStatus
+		aggregate.LatestStart = member.LatestStart
+		aggregate.LatestError = member.LatestError
+		aggregate.LatestEnd = nil
+		if member.LatestEnd != nil {
+			latestEnd := *member.LatestEnd
+			aggregate.LatestEnd = &latestEnd
+		}
+	}
 }
 
 func cloneRepositoryRunStats(value db.RepositoryRunStats) db.RepositoryRunStats {

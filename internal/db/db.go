@@ -63,6 +63,19 @@ func (d *DB) QueryRow(query string, args ...any) *sql.Row {
 	return d.QueryRowContext(context.Background(), query, args...)
 }
 
+// ReadSnapshot executes related reads against one committed version of the DB.
+func (d *DB) ReadSnapshot(ctx context.Context, read func(*sql.Tx) error) error {
+	tx, err := d.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := read(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (d *DB) Close() error {
 	if d.readDB == d.DB {
 		return d.DB.Close()
@@ -83,7 +96,7 @@ func Initialize(path string) (*DB, error) {
 	// (and WAL only makes sense on a file anyway).
 	dsn := path
 	if path != ":memory:" {
-		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=recursive_triggers(1)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -105,6 +118,11 @@ func Initialize(path string) (*DB, error) {
 		}
 	}
 	// :memory: must share its one connection: each connection has its own DB.
+	if path == ":memory:" {
+		if _, err = db.Exec(`PRAGMA recursive_triggers=ON`); err != nil {
+			return d, err
+		}
+	}
 
 	// Create tables
 	_, err = db.Exec(`
@@ -137,7 +155,9 @@ func Initialize(path string) (*DB, error) {
 		return d, err
 	}
 	if hasRepoKey {
-		_, err = db.Exec(executionIndexSchema)
+		if _, err = db.Exec(executionIndexSchema); err == nil {
+			err = installListReadSchema(d)
+		}
 	}
 
 	return d, err

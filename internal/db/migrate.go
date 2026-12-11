@@ -3,7 +3,7 @@ package db
 import "fmt"
 
 // Migrate upgrades an existing database to the current schema. Additive-only:
-// it adds missing schema without backfilling, rewriting, or dropping data. Call
+// it adds missing schema without rewriting or dropping history. Call
 // once at server startup (after Initialize).
 func Migrate(d *DB) error {
 	has, err := columnExists(d, "executions", "repo_key")
@@ -17,6 +17,9 @@ func Migrate(d *DB) error {
 	}
 	if _, err := d.Exec(componentSchema + executionIndexSchema + logRetentionIndexSchema); err != nil {
 		return fmt.Errorf("add component execution schema: %w", err)
+	}
+	if err := installListReadSchema(d); err != nil {
+		return fmt.Errorf("install list read schema: %w", err)
 	}
 	return nil
 }

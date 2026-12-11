@@ -2,14 +2,17 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"github.com/wnarutou/gitrieve/internal/config"
 	"github.com/wnarutou/gitrieve/internal/db"
@@ -160,4 +163,36 @@ func scheduledJobTotal(t *testing.T, server *Server, repoKey string) int64 {
 	}
 	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &body))
 	return body.Data.Total
+}
+
+func TestServerAutomaticallyBackfillsRepoHistoryOnUpgrade(t *testing.T) {
+	const repoKey = "github.com/upgrade/repo"
+	path := filepath.Join(t.TempDir(), "existing.db")
+	oldPath := viper.GetString("server.dbPath")
+	viper.Set("server.dbPath", path)
+	t.Cleanup(func() { viper.Set("server.dbPath", oldPath) })
+	t.Setenv("GITRIEVE_REPOSITORY_PROJECTION", "on")
+	legacy, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	_, err = legacy.Exec(`CREATE TABLE executions(id TEXT PRIMARY KEY,job_name TEXT NOT NULL,repo_key TEXT NOT NULL DEFAULT '',start_time DATETIME NOT NULL,end_time DATETIME,status TEXT NOT NULL,error_message TEXT,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+ INSERT INTO executions(id,job_name,repo_key,start_time,status,error_message) VALUES ('previous','repo',?,'2026-08-01 01:00:00','running',NULL)`, repoKey)
+	closeErr := legacy.Close()
+	require.NoError(t, err)
+	require.NoError(t, closeErr)
+	s := NewServer(&config.Config{Repository: []typedef.Repository{{Name: "repo", URL: repoKey}}})
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.Eventually(t, func() bool {
+		var ready bool
+		return s.database.QueryRow(`SELECT ready FROM repository_projection_state WHERE id=1`).Scan(&ready) == nil && ready
+	}, 3*time.Second, 10*time.Millisecond)
+	ctx := context.Background()
+	require.NoError(t, s.database.ReadRepositoryRuns(ctx, func(r *db.RepositoryRunReader) error {
+		rows, fast, err := r.Projected(ctx)
+		require.NoError(t, err)
+		require.True(t, fast)
+		require.Equal(t, "previous", rows[repoKey].LatestExecutionID)
+		require.Equal(t, "failed", rows[repoKey].LatestStatus)
+		require.Equal(t, int64(1), rows[repoKey].TotalRuns)
+		return nil
+	}))
 }
