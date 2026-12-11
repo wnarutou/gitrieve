@@ -127,6 +127,8 @@ nohup gitrieve daemon &
 
 ## Web UI
 
+**Upgrading an existing server?** Keep the same `server.dbPath` and follow the [database upgrade and rollback guide](docs/database-upgrade.md).
+
 `server` starts a web UI and HTTP API for managing archive jobs and configuration through a browser. It also runs the repository cron schedules, so a separate `daemon` process is not required.
 
 ```bash

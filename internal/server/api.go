@@ -21,11 +21,13 @@ import (
 	"github.com/wnarutou/gitrieve/internal/logger"
 	"github.com/wnarutou/gitrieve/internal/recovery"
 	"github.com/wnarutou/gitrieve/internal/typedef"
+	"github.com/wnarutou/gitrieve/internal/ui"
 )
 
 type API struct {
 	configMu            sync.RWMutex
 	config              *config.Config
+	catalog             *repositoryCatalog
 	db                  *db.DB
 	executor            *executor.Executor
 	readReloadSnapshot  func() (*config.ReloadSnapshot, error)
@@ -53,6 +55,7 @@ func NewAPI(cfg *config.Config, db *db.DB, exec *executor.Executor) *API {
 	currentDir, _ := os.Getwd()
 	api := &API{
 		config:             initial,
+		catalog:            newRepositoryCatalog(initial),
 		db:                 db,
 		executor:           exec,
 		readReloadSnapshot: config.ReadReloadSnapshot,
@@ -94,6 +97,7 @@ func (a *API) installPublishedConfig(published *config.Config) {
 		a.executor.RefreshConfig(published)
 	}
 	a.config = config.Clone(published)
+	a.catalog = newRepositoryCatalog(a.config)
 	if a.afterRuntimePublishForTest != nil {
 		a.afterRuntimePublishForTest()
 	}
@@ -660,89 +664,58 @@ func (a *API) GetJobs(c *gin.Context) {
 	}
 
 	const jobSelect = "SELECT id, job_name, repo_key, start_time, end_time, status, error_message FROM executions"
-
-	// Build query
-	query := jobSelect + " WHERE 1=1"
-	args := []interface{}{}
-
+	var predicates []string
+	var args []any
 	if status != "" && status != "all" {
-		query += " AND status = ?"
+		predicates = append(predicates, "status = ?")
 		args = append(args, status)
 	}
-
 	if repository != "" {
-		// name 模糊匹配原始输入；URL 搜索词先规范化，命中规范化后的 repo_key。
-		query += " AND (job_name LIKE ? ESCAPE '\\' OR repo_key LIKE ? ESCAPE '\\')"
+		predicates = append(predicates, `(job_name LIKE ? ESCAPE '\' OR repo_key LIKE ? ESCAPE '\')`)
 		args = append(args, "%"+escapeLike(repository)+"%", "%"+escapeLike(typedef.NormalizeURL(repository))+"%")
 	}
-
-	// Get total count
-	countQuery := "SELECT COUNT(*) FROM executions" + query[len(jobSelect):]
+	var where string
+	if len(predicates) > 0 {
+		where = " WHERE " + strings.Join(predicates, " AND ")
+	}
+	// Preserve the legacy scan's rowid tie order explicitly. The time index
+	// satisfies both terms, and a large page number must not wrap the offset.
+	maxInt := int(^uint(0) >> 1)
+	offset := maxInt
+	if page-1 <= maxInt/limit {
+		offset = (page - 1) * limit
+	}
+	catalog := a.repositoryCatalogSnapshot()
+	jobs := make([]Job, 0, limit)
 	var total int64
-	err := a.db.QueryRow(countQuery, args...).Scan(&total)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{
-			Code:    500,
-			Message: "Failed to count jobs: " + err.Error(),
-		})
-		return
-	}
-
-	// Get paginated results
-	query += " ORDER BY start_time DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, (page-1)*limit)
-
-	rows, err := a.db.Query(query, args...)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, Response{
-			Code:    500,
-			Message: "Failed to query jobs: " + err.Error(),
-		})
-		return
-	}
-	defer rows.Close()
-
-	jobs := make([]Job, 0)
-	cfg := a.configSnapshot()
-	for rows.Next() {
-		var job Job
-		var startTime time.Time
-		var endTime *time.Time
-		var errorMessage *string
-
-		var repoKey string
-		err := rows.Scan(&job.ID, &job.Name, &repoKey, &startTime, &endTime, &job.Status, &errorMessage)
+	ctx := c.Request.Context()
+	err := a.db.ReadSnapshot(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM executions"+where, args...).Scan(&total); err != nil {
+			return fmt.Errorf("count jobs: %w", err)
+		}
+		if int64(offset) >= total {
+			return nil
+		}
+		rows, err := tx.QueryContext(ctx, jobSelect+where+" ORDER BY start_time DESC, rowid ASC LIMIT ? OFFSET ?", append(args, limit, offset)...)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, Response{
-				Code:    500,
-				Message: "Failed to scan job: " + err.Error(),
-			})
-			return
+			return fmt.Errorf("query jobs: %w", err)
 		}
-
-		job.StartTime = &startTime
-		job.EndTime = endTime
-		if errorMessage != nil {
-			job.ErrorMessage = *errorMessage
-		}
-
-		// Resolve URL from config by identity key; unmatched (renamed/deleted/old
-		// empty-key rows) keeps the job_name snapshot and empty URL.
-		for _, repo := range cfg.Repository {
-			if repo.Matches(repoKey) {
-				job.URL = repo.URL
-				break
+		defer rows.Close()
+		for rows.Next() {
+			var job Job
+			var key string
+			var errorMessage sql.NullString
+			if err := rows.Scan(&job.ID, &job.Name, &key, &job.StartTime, &job.EndTime, &job.Status, &errorMessage); err != nil {
+				return fmt.Errorf("scan job: %w", err)
 			}
+			job.ErrorMessage = errorMessage.String
+			job.URL = catalog.jobURLs[typedef.NormalizeURL(key)]
+			jobs = append(jobs, job)
 		}
-
-		jobs = append(jobs, job)
-	}
-
-	if err := rows.Err(); err != nil {
-		c.JSON(http.StatusInternalServerError, Response{
-			Code:    500,
-			Message: "Failed to iterate jobs: " + err.Error(),
-		})
+		return rows.Err()
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, Response{Code: 500, Message: "Failed to list jobs: " + err.Error()})
 		return
 	}
 
@@ -866,36 +839,46 @@ func (a *API) GetRepositories(c *gin.Context) {
 }
 
 func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter, page, limit int, now time.Time) (ListRepositoriesResponse, error) {
-	var repos []typedef.Repository
-	var overdueGrace, stuckThreshold time.Duration
-	if cfg := a.configSnapshot(); cfg != nil {
-		repos = cfg.Repository
-		overdueGrace = cfg.SyncOverdueGrace
-		stuckThreshold = cfg.SyncStuckThreshold
-	}
-
+	catalog := a.repositoryCatalogSnapshot()
 	result := ListRepositoriesResponse{Page: page, Limit: limit}
 	err := a.db.ReadRepositoryRuns(ctx, func(reader *db.RepositoryRunReader) error {
+		selectPage := func(stats map[string]db.RepositoryRunStats, projected bool) {
+			attention := projected && filter.Sort == "attention"
+			matched := catalog.match(stats, filter.Search, now, attention)
+			result.Summary = summarizeRepositorySnapshot(matched)
+			filtered := filterRepositorySnapshot(matched, filter)
+			result.Total = len(filtered)
+			if attention {
+				result.Repositories = attentionPage(filtered, filter.Direction, page, limit)
+			} else {
+				sortRepositorySnapshot(filtered, filter.Sort, filter.Direction)
+				start := repositoryPageStart(len(filtered), page, limit)
+				result.Repositories = filtered[start:min(start+limit, len(filtered))]
+			}
+		}
+		stats, projected, projectionErr := reader.Projected(ctx)
+		if projected && projectionErr == nil {
+			selectPage(stats, true)
+			projectionErr = hydrateProjectedRepositoryPage(ctx, reader, result.Repositories)
+			if projectionErr == nil {
+				return nil
+			}
+		}
+		if projectionErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ui.Errorf("Repository summary unavailable; falling back to execution history: %s", projectionErr)
+		}
 		stats, err := reader.Latest(ctx)
 		if err != nil {
-			return err
+			return errors.Join(projectionErr, err)
 		}
-		snapshot := buildRepositorySnapshot(repos, stats, now, overdueGrace, stuckThreshold)
-		matched := searchRepositorySnapshot(snapshot, filter.Search)
-		result.Summary = summarizeRepositorySnapshot(matched)
-		filtered := filterRepositorySnapshot(matched, filter)
-		sortRepositorySnapshot(filtered, filter.Sort, filter.Direction)
-
-		result.Total = len(filtered)
-		start := result.Total
-		if page <= 1+result.Total/limit {
-			start = (page - 1) * limit
-		}
-		result.Repositories = filtered[start:min(start+limit, result.Total)]
+		selectPage(stats, false)
 		for i := range result.Repositories {
 			repo := &result.Repositories[i]
 			if repo.LastAttemptTime == nil {
-				continue // no matching executions in this read snapshot
+				continue
 			}
 			group := repo.GetType() == typedef.TypeOrg || repo.GetType() == typedef.TypeUser
 			total, success, failed, err := reader.Counts(ctx, repo.Key(), group)

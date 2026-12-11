@@ -29,14 +29,16 @@ import (
 )
 
 type Server struct {
-	router           *gin.Engine
-	scheduler        gocron.Scheduler
-	database         *db.DB
-	executor         *executor.Executor
-	api              *internalserver.API
-	schedulerMu      sync.Mutex
-	logCleanupCancel context.CancelFunc
-	logCleanupDone   chan struct{}
+	router                   *gin.Engine
+	scheduler                gocron.Scheduler
+	database                 *db.DB
+	executor                 *executor.Executor
+	api                      *internalserver.API
+	schedulerMu              sync.Mutex
+	logCleanupCancel         context.CancelFunc
+	logCleanupDone           chan struct{}
+	repositoryBackfillCancel context.CancelFunc
+	repositoryBackfillDone   chan struct{}
 }
 
 func NewServer(cfg *config.Config) *Server {
@@ -66,9 +68,12 @@ func (s *Server) setupRoutes(cfg *config.Config) {
 	}
 	s.database = database
 
-	// 迁移旧库（新增 repo_key 列）。失败宁可起不来，也不在坏 schema 上跑。
+	// Install additive schema before scheduling writes. Large Repo backfills run later.
 	if err := db.Migrate(database); err != nil {
 		ui.ErrorfExit("Failed to migrate database: %s", err)
+	}
+	if err := database.ConfigureRepositoryProjection(context.Background(), os.Getenv("GITRIEVE_REPOSITORY_PROJECTION")); err != nil {
+		ui.ErrorfExit("Failed to configure repository projection: %s", err)
 	}
 	if err := database.ReconcileInterrupted(context.Background(), time.Now()); err != nil {
 		ui.ErrorfExit("Failed to reconcile interrupted executions: %s", err)
@@ -146,6 +151,7 @@ func (s *Server) setupRoutes(cfg *config.Config) {
 	apiGroup.POST("/api/config/import", api.ApplyImport)
 	apiGroup.POST("/api/config/reload", api.ReloadConfig)
 	apiGroup.GET("/api/metrics", monitor.GetMetrics)
+	s.startRepositoryBackfill()
 	s.startLogCleanup(24 * time.Hour)
 }
 
@@ -225,6 +231,10 @@ func (s *Server) Close() error {
 	var apiErr, schedulerErr, executorErr, databaseErr error
 	if s.api != nil {
 		apiErr = s.api.Close()
+	}
+	if s.repositoryBackfillCancel != nil {
+		s.repositoryBackfillCancel()
+		<-s.repositoryBackfillDone
 	}
 	if s.logCleanupCancel != nil {
 		s.logCleanupCancel()

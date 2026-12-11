@@ -125,6 +125,8 @@ nohup gitrieve daemon &
 
 ## Web UI
 
+**已有服务器升级：** 请保留现有 `server.dbPath`，按[数据库升级与回退指南](docs/database-upgrade.md)备份和升级。
+
 `server` 命令会启动一个 Web UI 和 HTTP API，让你可以通过浏览器管理归档任务和配置。它也会执行仓库的 Cron 调度，因此无需再单独运行 `daemon` 进程。
 
 ```bash
