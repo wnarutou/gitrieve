@@ -5,6 +5,7 @@ package retry
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand"
 	"net/url"
 	"strconv"
@@ -69,6 +70,11 @@ func classify(err error) (retryable bool, wait time.Duration) {
 	// Network-level errors (connection reset, timeout, ...).
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
+		return true, 0
+	}
+	// The REST and GraphQL decoders can return a truncated response body
+	// directly, after the HTTP request itself has succeeded.
+	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return true, 0
 	}
 

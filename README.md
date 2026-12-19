@@ -107,6 +107,20 @@ With `useCache: true`, normal syncs also restore a missing or incomplete local c
 
 New archives write a `.sha256` sidecar next to the `.tar.gz`; restores verify it when present. Archives created by older versions without a sidecar remain supported. Issue, discussion, and wiki caches are restored when their download options are enabled. Release assets are stored directly in the configured storage and need no separate local cache restore.
 
+For unstable first-time code clones, set `cloneBatchSize: 50` on the repository
+(or use **Initial clone batch size** in the UI). It is off by default (`0`),
+requires `useCache: true`, `depth: 0`, native Git on `PATH`, and a remote that
+supports Git protocol v2, shallow fetches, `blob:none` filtering, and fetching pinned object IDs. Existing or restored
+code caches and Wiki sync are unchanged. Successful batches are kept in the
+repository's `code-bootstrap` directory and reused on the next sync. The first
+fetch and subsequent history fetches omit file contents. Then missing objects
+are fetched in groups of up to 64; a group interrupted by EOF is split into
+smaller groups. Successful object groups are not fetched again on restart.
+The code cache and archive are not published until all reachable objects are
+present and connectivity has been verified without partial-clone allowances.
+Neither the commit depth nor the object count caps transfer bytes; a single
+large object can still fail.
+
 ### release
 
 `release` archives all release assets of a repository.
@@ -114,6 +128,13 @@ New archives write a `.sha256` sidecar next to the `.tar.gz`; restores verify it
 ```bash
 gitrieve release gitrieve
 ```
+
+If a download is interrupted, gitrieve can resume from a temporary file using
+HTTP Range when the server provides a strong ETag. Otherwise it retries from
+the beginning. It uses `retryMaxCount` and `retryBaseDelay` (default: three
+retries, starting at five seconds). Only a complete, size-checked file is
+published to storage. Partial files do not carry over to another sync; allow
+enough space in the system temporary directory for active downloads.
 
 ### daemon
 

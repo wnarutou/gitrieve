@@ -49,6 +49,7 @@ var repoFields = []struct {
 	{"orgName", func(r typedef.Repository) interface{} { return r.OrgName }},
 	{"allBranches", func(r typedef.Repository) interface{} { return r.AllBranches }},
 	{"depth", func(r typedef.Repository) interface{} { return r.Depth }},
+	{"cloneBatchSize", func(r typedef.Repository) interface{} { return r.CloneBatchSize }},
 	{"downloadReleases", func(r typedef.Repository) interface{} { return r.DownloadReleases }},
 	{"downloadIssues", func(r typedef.Repository) interface{} { return r.DownloadIssues }},
 	{"downloadWiki", func(r typedef.Repository) interface{} { return r.DownloadWiki }},

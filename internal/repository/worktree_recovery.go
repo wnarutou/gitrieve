@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -20,6 +21,12 @@ var errManagedWorktreeRecovery = errors.New("recover managed worktree after pull
 // the current local HEAD. It never resets to an origin ref or removes .git, so
 // previously fetched branches, tags, and objects remain deletion-safe.
 func restoreManagedWorktree(repo *git.Repository, worktree *git.Worktree) error {
+	if runtime.GOOS == "windows" {
+		// Windows may not round-trip Unix executable bits or materialize
+		// symlinks. Verify their Windows representations without rewriting
+		// the original index or tree modes.
+		return restoreManagedWorktreeWithChmod(repo, worktree, nil)
+	}
 	root := filepath.Clean(worktree.Filesystem.Root())
 	return restoreManagedWorktreeWithChmod(repo, worktree, func(name string, mode os.FileMode) error {
 		return os.Chmod(filepath.Join(root, filepath.FromSlash(name)), mode)
@@ -62,8 +69,10 @@ func restoreManagedWorktreeWithChmod(repo *git.Repository, worktree *git.Worktre
 	if err := cleanManagedWorktree(repo, worktree, gitlinks); err != nil {
 		return fmt.Errorf("clean untracked files from managed worktree: %w", err)
 	}
-	if err := repairWorktreeModes(repo, worktree, chmod); err != nil {
-		return err
+	if chmod != nil {
+		if err := repairWorktreeModes(repo, worktree, chmod); err != nil {
+			return err
+		}
 	}
 
 	headAfter, err := repo.Head()
@@ -75,7 +84,7 @@ func restoreManagedWorktreeWithChmod(repo *git.Repository, worktree *git.Worktre
 			headBefore.Name(), headBefore.Hash(), headAfter.Name(), headAfter.Hash())
 	}
 
-	status, err := managedWorktreeStatus(repo, worktree)
+	status, err := managedWorktreeStatusWithModes(repo, worktree, chmod == nil)
 	if err != nil {
 		return fmt.Errorf("verify managed worktree recovery: %w", err)
 	}

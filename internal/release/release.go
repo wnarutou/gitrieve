@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -106,93 +107,35 @@ func DownloadAllAssets(ctx context.Context, repo typedef.Repository, storages []
 			if asset.GetState() != "uploaded" {
 				continue
 			}
-			allReleaseSize = allReleaseSize + *asset.Size
+			if asset.Size == nil || asset.GetSize() < 0 {
+				return fmt.Errorf("invalid size for release asset %q", asset.GetName())
+			}
+			allReleaseSize += asset.GetSize()
 			filename := fmt.Sprintf("%s/%s", release.GetTagName(), asset.GetName())
-			var needDownloadStorage []typedef.MultiStorage
+			var destinations []assetDestination
 			for _, s := range storages {
 				backend, err := storage.GetStorage(s)
 				if err != nil {
 					return err
 				}
-				var objectMetaInfo []storage.ObjectMetaInfo
+				target := path.Join(s.Path, r.Host, r.Owner, r.Name, "release", filename)
 				if s.Type == storage.FileStorage {
-					if filepath.IsAbs(s.Path) {
-						objectMetaInfo, err = backend.ListObjectMetaInfo(path.Join(s.Path, r.Host, r.Owner, r.Name, "release", filename))
-						if err != nil {
-							needDownloadStorage = append(needDownloadStorage, s)
-							continue
-						}
-					} else {
-						currentDir, err := os.Getwd()
-						if err != nil {
-							return err
-						}
-						objectMetaInfo, err = backend.ListObjectMetaInfo(path.Join(currentDir, s.Path, r.Host, r.Owner, r.Name, "release", filename))
-						if err != nil {
-							needDownloadStorage = append(needDownloadStorage, s)
-							continue
-						}
-					}
-				} else {
-					objectMetaInfo, err = backend.ListObjectMetaInfo(path.Join(s.Path, r.Host, r.Owner, r.Name, "release", filename))
-					if err != nil {
-						needDownloadStorage = append(needDownloadStorage, s)
-						continue
-					}
-				}
-
-				if len(objectMetaInfo) == 0 {
-					needDownloadStorage = append(needDownloadStorage, s)
-					continue
-				}
-				if objectMetaInfo[0].Size != int64(asset.GetSize()) {
-					needDownloadStorage = append(needDownloadStorage, s)
-					continue
-				}
-			}
-			if len(needDownloadStorage) == 0 {
-				continue
-			}
-			// download asset
-			ui.Printf("Downloading %s asset %s", *release.TagName, asset.GetName())
-			rc, err := c.DownloadAsset(ctx, r.Owner, r.Name, asset.GetID())
-			if err != nil {
-				return err
-			}
-			defer rc.Close()
-			// put rc to file
-			data, err := io.ReadAll(rc)
-			if err != nil {
-				return err
-			}
-			for _, s := range needDownloadStorage {
-				backend, err := storage.GetStorage(s)
-				if err != nil {
-					return err
-				}
-
-				if s.Type == storage.FileStorage {
-					if filepath.IsAbs(s.Path) {
-						err = backend.PutObject(path.Join(s.Path, r.Host, r.Owner, r.Name, "release", filename), data)
-						if err != nil {
-							return err
-						}
-					} else {
-						currentDir, err := os.Getwd()
-						if err != nil {
-							return err
-						}
-						err = backend.PutObject(path.Join(currentDir, s.Path, r.Host, r.Owner, r.Name, "release", filename), data)
-						if err != nil {
-							return err
-						}
-					}
-				} else {
-					err = backend.PutObject(path.Join(s.Path, r.Host, r.Owner, r.Name, "release", filename), data)
+					target, err = filepath.Abs(target)
 					if err != nil {
 						return err
 					}
 				}
+				objects, err := backend.ListObjectMetaInfo(target)
+				if err != nil || len(objects) == 0 || objects[0].Size != int64(asset.GetSize()) {
+					destinations = append(destinations, assetDestination{backend: backend, target: target})
+				}
+			}
+			if len(destinations) == 0 {
+				continue
+			}
+			ui.Printf("Downloading %s asset %s", release.GetTagName(), asset.GetName())
+			if err := downloadAndStoreAsset(ctx, c, r, asset, destinations); err != nil {
+				return fmt.Errorf("release asset %q: %w", filename, err)
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -258,6 +201,33 @@ func DownloadAllAssets(ctx context.Context, repo typedef.Repository, storages []
 	}
 	if maintenance.Requested(ctx) {
 		return maintenance.ErrRequested
+	}
+	return nil
+}
+
+type assetDestination struct {
+	backend storage.Storage
+	target  string
+}
+
+func downloadAndStoreAsset(ctx context.Context, c *github.Client, repo *scm.Repository, asset *gh.ReleaseAsset, destinations []assetDestination) (resultErr error) {
+	staged, err := os.CreateTemp("", "gitrieve-release-*")
+	if err != nil {
+		return fmt.Errorf("create release asset staging file: %w", err)
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, staged.Close(), os.Remove(staged.Name()))
+	}()
+	if err := c.DownloadAssetTo(ctx, repo.Owner, repo.Name, asset.GetID(), int64(asset.GetSize()), staged); err != nil {
+		return err
+	}
+	for _, dest := range destinations {
+		if _, err := staged.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("rewind release asset staging file: %w", err)
+		}
+		if err := dest.backend.PutObjectReader(ctx, dest.target, staged); err != nil {
+			return err
+		}
 	}
 	return nil
 }

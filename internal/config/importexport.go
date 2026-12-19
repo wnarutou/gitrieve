@@ -406,6 +406,9 @@ func ValidateImport(doc *ExportConfig) []string {
 	errs := validateGitHubAccounts(doc.GitHubAccounts)
 	seen := map[string]string{}
 	for _, repo := range doc.Repository {
+		if err := repo.ValidateCloneBatchSize(); err != nil {
+			errs = append(errs, fmt.Sprintf("repository %q: %s", repo.Name, err))
+		}
 		if repo.Key() == "" {
 			errs = append(errs, fmt.Sprintf("repository %q (type %q) has an empty URL and no orgName", repo.Name, repo.GetType()))
 			continue

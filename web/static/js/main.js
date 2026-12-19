@@ -576,6 +576,7 @@ function openRepoForm(repo) {
     $('#repo-org').value = repo ? (repo.OrgName || '') : '';
     $('#repo-cron').value = repo ? (repo.Cron || '') : '';
     $('#repo-depth').value = repo ? (repo.Depth || 0) : 0;
+    $('#repo-clone-batch-size').value = repo ? (repo.CloneBatchSize || 0) : 0;
     $('#repo-uses').checked = !!(repo && repo.UseCache);
     $('#repo-allbranches').checked = !!(repo && repo.AllBranches);
     $('#repo-releases').checked = !!(repo && repo.DownloadReleases);
@@ -618,6 +619,7 @@ async function saveRepo(ev) {
         UseCache: $('#repo-uses').checked,
         AllBranches: $('#repo-allbranches').checked,
         Depth: parseInt($('#repo-depth').value, 10) || 0,
+        CloneBatchSize: parseInt($('#repo-clone-batch-size').value, 10) || 0,
         DownloadReleases: $('#repo-releases').checked,
         DownloadIssues: $('#repo-issues').checked,
         DownloadWiki: $('#repo-wiki').checked,

@@ -20,6 +20,10 @@ import (
 // paths are now ordinary tracked directories. Those hide their children and
 // falsely report them deleted. Keep .gitmodules itself byte-for-byte intact.
 func managedWorktreeStatus(repo *git.Repository, worktree *git.Worktree) (git.Status, error) {
+	return managedWorktreeStatusWithModes(repo, worktree, false)
+}
+
+func managedWorktreeStatusWithModes(repo *git.Repository, worktree *git.Worktree, windowsModes bool) (git.Status, error) {
 	idx, err := repo.Storer.Index()
 	if err != nil {
 		return nil, err
@@ -53,7 +57,30 @@ func managedWorktreeStatus(repo *git.Repository, worktree *git.Worktree) (git.St
 			gitlinks[entry.Name] = entry.Hash
 		}
 	}
-	unstaged, err := merkletrie.DiffTree(mindex.NewRootNode(idx), filesystem.NewRootNode(worktree.Filesystem, gitlinks), equals)
+	worktreeEquals := equals
+	if windowsModes {
+		const hashSize = len(plumbing.Hash{})
+		regular, executable := filemode.Regular.Bytes(), filemode.Executable.Bytes()
+		symlink := filemode.Symlink.Bytes()
+		isRegularFile := func(mode []byte) bool {
+			return bytes.Equal(mode, regular) || bytes.Equal(mode, executable)
+		}
+		worktreeEquals = func(a, b noder.Hasher) bool {
+			if equals(a, b) {
+				return true
+			}
+			// The go-git leaf nodes append their mode to the object ID.
+			// The index can describe a Unix executable or a symlink that
+			// go-git materialized on Windows as a plain file. Accept only
+			// a byte-for-byte match in the index-to-worktree direction.
+			x, y := a.Hash(), b.Hash()
+			return len(x) == hashSize+len(regular) && len(y) == len(x) &&
+				(isRegularFile(x[hashSize:]) || bytes.Equal(x[hashSize:], symlink)) &&
+				isRegularFile(y[hashSize:]) &&
+				bytes.Equal(x[:hashSize], y[:hashSize])
+		}
+	}
+	unstaged, err := merkletrie.DiffTree(mindex.NewRootNode(idx), filesystem.NewRootNode(worktree.Filesystem, gitlinks), worktreeEquals)
 	if err != nil {
 		return nil, err
 	}
