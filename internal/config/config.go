@@ -463,6 +463,9 @@ func validateIdentity(cfg *Config) error {
 			return fmt.Errorf("repository %q (type %q) has an empty URL and no orgName; every repository needs a URL identity",
 				repo.Name, repo.GetType())
 		}
+		if err := repo.ValidateCloneBatchSize(); err != nil {
+			return fmt.Errorf("repository %q: %w", repo.Name, err)
+		}
 	}
 	return nil
 }

@@ -1042,6 +1042,10 @@ func (a *API) CreateRepository(c *gin.Context) {
 		})
 		return
 	}
+	if err := repo.ValidateCloneBatchSize(); err != nil {
+		c.JSON(http.StatusBadRequest, Response{Code: 400, Message: err.Error()})
+		return
+	}
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
 	next := config.Clone(a.config)
@@ -1149,6 +1153,10 @@ func (a *API) UpdateRepository(c *gin.Context) {
 			Code:    400,
 			Message: "Repository needs a non-empty URL (or orgName for user/org type)",
 		})
+		return
+	}
+	if err := updated.ValidateCloneBatchSize(); err != nil {
+		c.JSON(http.StatusBadRequest, Response{Code: 400, Message: err.Error()})
 		return
 	}
 	for i, other := range next.Repository {

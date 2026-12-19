@@ -32,14 +32,15 @@ func TestSyncFollowsCompleteNextIssueLink(t *testing.T) {
 		name        string
 		query       string
 		incremental bool
-		retry       bool
+		retryStatus int
 		failure     bool
 	}{
 		{name: "page_and_cursor", query: "direction=asc&per_page=100&sort=updated&state=all&after=opaque%2Bcursor%2F%3D&page=100"},
 		{name: "cursor_only", query: "direction=asc&per_page=100&sort=updated&state=all&after=opaque%2Bcursor%2F%3D"},
 		{name: "page_only", query: "direction=asc&per_page=100&sort=updated&state=all&page=2"},
 		{name: "incremental", query: "direction=asc&per_page=100&sort=updated&state=all&since=2026-01-01T00%3A00%3A00Z&after=opaque%3D", incremental: true},
-		{name: "retry_next_page", query: "after=opaque%2Bcursor%2F%3D&page=100", retry: true},
+		{name: "retry_next_page", query: "after=opaque%2Bcursor%2F%3D&page=100", retryStatus: http.StatusServiceUnavailable},
+		{name: "retry_truncated_next_page", query: "after=opaque%2Bcursor%2F%3D", retryStatus: http.StatusOK},
 		{name: "next_page_error", query: "after=opaque%3D", failure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,19 +85,23 @@ func TestSyncFollowsCompleteNextIssueLink(t *testing.T) {
 						}
 						response.Header.Set("Link", `<https://api.github.com/repositories/123/issues?page=1>; rel="first", <`+nextURL+`>; rel="next"`)
 					case 2, 3:
-						require.True(t, listCalls == 2 || tc.retry, "unexpected extra issues request")
+						require.True(t, listCalls == 2 || tc.retryStatus != 0, "unexpected extra issues request")
 						if req.URL.String() != nextURL {
 							response.StatusCode = http.StatusUnprocessableEntity
 							body = `{"message":"Pagination with the page parameter is not supported for large datasets"}`
 							response.Body = io.NopCloser(strings.NewReader(body))
 							return response, nil
 						}
-						if tc.failure || (tc.retry && listCalls == 2) {
+						if tc.failure || (tc.retryStatus != 0 && listCalls == 2) {
 							response.StatusCode = http.StatusUnprocessableEntity
-							if tc.retry {
-								response.StatusCode = http.StatusServiceUnavailable
+							body = `{"message":"next page failed"}`
+							if tc.retryStatus != 0 {
+								response.StatusCode = tc.retryStatus
 							}
-							response.Body = io.NopCloser(strings.NewReader(`{"message":"next page failed"}`))
+							if tc.retryStatus == http.StatusOK {
+								body = `[{"number":999,"body":"truncated`
+							}
+							response.Body = io.NopCloser(strings.NewReader(body))
 							return response, nil
 						}
 						// A previous-page link must not cause another request.
@@ -125,10 +130,11 @@ func TestSyncFollowsCompleteNextIssueLink(t *testing.T) {
 			}
 			require.NoError(t, err)
 			wantCalls := 2
-			if tc.retry {
+			if tc.retryStatus != 0 {
 				wantCalls++
 			}
 			require.Equal(t, wantCalls, listCalls, "must consume every page, including cursor-only pages")
+			require.NoFileExists(t, filepath.Join(issuesDir, "#999.md"))
 			for _, file := range []string{"#1.md", "#2.md"} {
 				content, err := os.ReadFile(filepath.Join(issuesDir, file))
 				require.NoError(t, err)

@@ -15,7 +15,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/google/uuid"
-	"github.com/wnarutou/gitrieve/internal/archive"
 	"github.com/wnarutou/gitrieve/internal/cache"
 	internalconfig "github.com/wnarutou/gitrieve/internal/config"
 	"github.com/wnarutou/gitrieve/internal/lock"
@@ -101,6 +100,7 @@ func appendConcreteRepositories(ret []typedef.Repository, configured typedef.Rep
 			Type:               typedef.TypeRepo,
 			AllBranches:        configured.AllBranches,
 			Depth:              configured.Depth,
+			CloneBatchSize:     configured.CloneBatchSize,
 			DownloadReleases:   configured.DownloadReleases,
 			DownloadIssues:     configured.DownloadIssues,
 			DownloadWiki:       configured.DownloadWiki,
@@ -119,6 +119,11 @@ func Sync(ctx context.Context, repo typedef.Repository, iswiki bool, storages []
 	}
 	if maintenance.Requested(ctx) {
 		return maintenance.ErrRequested
+	}
+	if !iswiki {
+		if err := repo.ValidateCloneBatchSize(); err != nil {
+			return err
+		}
 	}
 	// Only an interruption caused by the soft signal is a maintenance stop.
 	// Real Git, archive and storage failures keep their original errors.
@@ -221,7 +226,12 @@ func Sync(ctx context.Context, repo typedef.Repository, iswiki bool, storages []
 	accounts := newGitAccounts(ctx, r.Host)
 
 	// clone the repo if it does not exist, otherwise pull
-	if !exist {
+	if !exist && !iswiki && repo.CloneBatchSize > 0 {
+		isUpdated = true
+		if err := bootstrapClone(syncCtx, gitDir, "https://"+gitUrl, repo.CloneBatchSize, accounts); err != nil {
+			return fmt.Errorf("batched initial clone: %w", err)
+		}
+	} else if !exist {
 		isUpdated = true
 		ui.Printf("Sync phase: Git clone started")
 		err = accounts.do(syncCtx, func(auth transport.AuthMethod) error {
@@ -298,7 +308,7 @@ func Sync(ctx context.Context, repo typedef.Repository, iswiki bool, storages []
 		// absolute path and never changes the process cwd, so it is safe to
 		// run from concurrent job goroutines.
 		ui.Printf("Sync phase: archive creation started")
-		packed, err := archive.Create(ctx, gitDir, targetDir)
+		packed, err := createManagedArchive(ctx, gitRepo, gitDir, targetDir)
 		if err != nil {
 			ui.Errorf("Error creating archive, %s", err)
 			return err

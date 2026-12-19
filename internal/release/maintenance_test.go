@@ -44,7 +44,7 @@ func TestMaintenanceReleaseFinishesCurrentFileBeforeStopping(t *testing.T) {
 				default:
 					return nil, fmt.Errorf("started another asset after maintenance: %s", r.URL)
 				}
-				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r}, nil
 			})
 			out := t.TempDir()
 			out2 := t.TempDir()

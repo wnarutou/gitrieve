@@ -25,6 +25,13 @@ func (f *File) Close() error {
 // the archived tree and on the same mounted cache volume. The caller must Close
 // it after publishing to every destination. It never changes the process cwd.
 func Create(ctx context.Context, sourceDir, targetName string) (_ *File, resultErr error) {
+	return CreateWithPermissions(ctx, sourceDir, targetName, nil)
+}
+
+// CreateWithPermissions overrides the tar header permissions of regular files
+// at the given slash-separated paths relative to sourceDir. It never chmods
+// the source or changes permissions on directories and symlinks.
+func CreateWithPermissions(ctx context.Context, sourceDir, targetName string, permissions map[string]fs.FileMode) (_ *File, resultErr error) {
 	if !filepath.IsAbs(sourceDir) {
 		return nil, fmt.Errorf("archive: sourceDir must be an absolute path, got %q", sourceDir)
 	}
@@ -46,7 +53,7 @@ func Create(ctx context.Context, sourceDir, targetName string) (_ *File, resultE
 			resultErr = errors.Join(resultErr, packed.Close())
 		}
 	}()
-	if err := writeArchive(ctx, temp, sourceDir, targetName); err != nil {
+	if err := writeArchive(ctx, temp, sourceDir, targetName, permissions); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -67,7 +74,7 @@ func Create(ctx context.Context, sourceDir, targetName string) (_ *File, resultE
 
 // Walk one entry at a time instead of retaining a manifest for the entire tree.
 // File payloads pass through one reusable buffer and gzip's compression window.
-func writeArchive(ctx context.Context, dst io.Writer, sourceDir, targetName string) (resultErr error) {
+func writeArchive(ctx context.Context, dst io.Writer, sourceDir, targetName string, permissions map[string]fs.FileMode) (resultErr error) {
 	gz := gzip.NewWriter(dst)
 	defer func() { resultErr = errors.Join(resultErr, gz.Close()) }()
 	tw := tar.NewWriter(gz)
@@ -99,7 +106,11 @@ func writeArchive(ctx context.Context, dst io.Writer, sourceDir, targetName stri
 		if err != nil {
 			return err
 		}
-		header.Name = path.Join(targetName, filepath.ToSlash(relative))
+		relative = filepath.ToSlash(relative)
+		header.Name = path.Join(targetName, relative)
+		if mode, ok := permissions[relative]; ok && info.Mode().IsRegular() {
+			header.Mode = (header.Mode &^ 0o777) | int64(mode.Perm())
+		}
 		if info.IsDir() {
 			header.Name += "/"
 		}

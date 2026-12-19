@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/stretchr/testify/require"
@@ -64,6 +65,78 @@ func TestRepairWorktreeModesRejectsFilesystemThatCannotPersistExecutableBit(t *t
 	require.ErrorContains(t, err, "script.sh")
 	require.ErrorContains(t, err, "expected 100755")
 	require.ErrorContains(t, err, "actual 100644")
+}
+
+func TestManagedWindowsWorktreeStatusPreservesStagedAndContentChanges(t *testing.T) {
+	repo, worktree, filesystem := newMemoryRepository(t)
+	const script = "script.sh"
+	writeBillyFile(t, filesystem, script, []byte("original\n"), 0o755)
+	_, err := worktree.Add(script)
+	require.NoError(t, err)
+	_, err = worktree.Commit("executable", &git.CommitOptions{Author: testSignature()})
+	require.NoError(t, err)
+	rewriteBillyMode(t, filesystem, script, 0o644)
+
+	status, err := managedWorktreeStatusWithModes(repo, worktree, true)
+	require.NoError(t, err)
+	require.True(t, status.IsClean())
+
+	writeBillyFile(t, filesystem, script, []byte("modified\n"), 0o644)
+	status, err = managedWorktreeStatusWithModes(repo, worktree, true)
+	require.NoError(t, err)
+	require.Equal(t, git.Modified, status.File(script).Worktree)
+
+	idx, err := repo.Storer.Index()
+	require.NoError(t, err)
+	entry, err := idx.Entry(script)
+	require.NoError(t, err)
+	entry.Mode = filemode.Regular
+	require.NoError(t, repo.Storer.SetIndex(idx))
+	writeBillyFile(t, filesystem, script, []byte("original\n"), 0o644)
+	status, err = managedWorktreeStatusWithModes(repo, worktree, true)
+	require.NoError(t, err)
+	require.Equal(t, git.Modified, status.File(script).Staging)
+	require.Equal(t, git.Unmodified, status.File(script).Worktree)
+}
+
+func TestManagedWindowsWorktreeStatusAcceptsExactSymlinkPlaceholder(t *testing.T) {
+	repo, worktree, filesystem := newMemoryRepository(t)
+	const name = "link"
+	const target = "dir/file"
+	writeBillyFile(t, filesystem, name, []byte(target), 0o644)
+	_, err := worktree.Add(name)
+	require.NoError(t, err)
+	idx, err := repo.Storer.Index()
+	require.NoError(t, err)
+	entry, err := idx.Entry(name)
+	require.NoError(t, err)
+	entry.Mode = filemode.Symlink
+	require.NoError(t, repo.Storer.SetIndex(idx))
+	_, err = worktree.Commit("symlink", &git.CommitOptions{Author: testSignature()})
+	require.NoError(t, err)
+
+	strict, err := managedWorktreeStatus(repo, worktree)
+	require.NoError(t, err)
+	require.Equal(t, git.Modified, strict.File(name).Worktree)
+	windows, err := managedWorktreeStatusWithModes(repo, worktree, true)
+	require.NoError(t, err)
+	require.True(t, windows.IsClean())
+
+	writeBillyFile(t, filesystem, name, []byte("tampered"), 0o644)
+	windows, err = managedWorktreeStatusWithModes(repo, worktree, true)
+	require.NoError(t, err)
+	require.Equal(t, git.Modified, windows.File(name).Worktree)
+
+	// A symlink pointing at the expected bytes is not a valid replacement
+	// for a regular file; only the index-symlink/worktree-file case is valid.
+	entry.Mode = filemode.Regular
+	require.NoError(t, repo.Storer.SetIndex(idx))
+	require.NoError(t, filesystem.Remove(name))
+	require.NoError(t, filesystem.Symlink(target, name))
+	windows, err = managedWorktreeStatusWithModes(repo, worktree, true)
+	require.NoError(t, err)
+	require.Equal(t, git.Modified, windows.File(name).Staging)
+	require.Equal(t, git.Modified, windows.File(name).Worktree)
 }
 
 func TestRestoreManagedWorktreeDiscardsOnlyDerivedStateAndPreservesHistory(t *testing.T) {

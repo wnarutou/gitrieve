@@ -3,6 +3,8 @@ package retry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"testing"
@@ -185,6 +187,22 @@ func TestDoExhaustsRetries(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Equal(t, 3, calls) // 1 initial + 2 retries
+}
+
+func TestDoUnexpectedEOFUsesRetryBudget(t *testing.T) {
+	for _, lastErr := range []error{io.ErrUnexpectedEOF, fmt.Errorf("decode response: %w", io.ErrUnexpectedEOF)} {
+		calls := 0
+		err := Do(context.Background(), Config{MaxRetries: 2, BaseDelay: time.Millisecond}, func() error {
+			calls++
+			return lastErr
+		})
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, 3, calls)
+	}
+	for _, err := range []error{io.EOF, errors.New("unexpected EOF")} {
+		retryable, _ := classify(err)
+		require.False(t, retryable, "only the unexpected EOF sentinel represents a known truncated read")
+	}
 }
 
 func TestDoNonRetryableImmediate(t *testing.T) {
