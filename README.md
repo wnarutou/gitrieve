@@ -111,7 +111,7 @@ For unstable first-time code clones, set `cloneBatchSize: 50` on the repository
 (or use **Initial clone batch size** in the UI). It is off by default (`0`),
 requires `useCache: true`, `depth: 0`, native Git on `PATH`, and a remote that
 supports Git protocol v2, shallow fetches, `blob:none` filtering, and fetching pinned object IDs. Existing or restored
-code caches and Wiki sync are unchanged. Successful batches are kept in the
+code caches and Wiki sync do not use `cloneBatchSize`. Successful batches are kept in the
 repository's `code-bootstrap` directory and reused on the next sync. The first
 fetch and subsequent history fetches omit file contents. Missing objects are
 then fetched in batches starting at 64. After three consecutive successes, the
@@ -122,6 +122,17 @@ The code cache and archive are not published until all reachable objects are
 present and connectivity has been verified without partial-clone allowances.
 Neither the commit depth nor the object count caps transfer bytes; a single
 large object can still fail.
+
+With `useCache: true`, ordinary code fetches switch to resumable batches after
+an EOF when objects still need to be fetched. This does not require setting
+`cloneBatchSize`. It requires native Git on `PATH` and a remote that supports
+Git protocol v2, `blob:none` filtering, and fetching pinned object IDs.
+Missing objects use the same adaptive batch sizes as the initial clone.
+Progress is kept in `.gitrieve/<host>/<owner>/<repo>/code-fetch`. The next sync
+checks the upstream refs again and reuses objects already downloaded, even if
+the branch tip advanced. Only verified objects and refs are published to the
+code cache, and the archive is not updated while the staged fetch is incomplete.
+This resumes at object boundaries, not at a byte offset within a pack.
 
 ### release
 

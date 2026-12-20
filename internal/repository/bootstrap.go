@@ -38,7 +38,11 @@ func bootstrapClone(ctx context.Context, target, remoteURL string, batch int, ac
 	if _, err := exec.LookPath("git"); err != nil {
 		return fmt.Errorf("cloneBatchSize requires native Git on PATH: %w", err)
 	}
-	return batchedClone(ctx, target, remoteURL, batch, func(ctx context.Context, dir string, args ...string) (string, error) {
+	return batchedClone(ctx, target, remoteURL, batch, nativeGitRunner(accounts, "initial clone batch"))
+}
+
+func nativeGitRunner(accounts *gitAccounts, phase string) bootstrapRunner {
+	return func(ctx context.Context, dir string, args ...string) (string, error) {
 		command := bootstrapCommand(args)
 		if command != "fetch" && command != "ls-remote" {
 			return runBootstrapGit(ctx, dir, nil, args...)
@@ -55,10 +59,10 @@ func bootstrapClone(ctx context.Context, target, remoteURL string, batch int, ac
 				// same large batch again. A single object still gets EOF retries.
 				return operation()
 			}
-			return retryGitEOF(ctx, "initial clone batch", operation)
+			return retryGitEOF(ctx, phase, operation)
 		})
 		return output, err
-	})
+	}
 }
 
 func batchedClone(ctx context.Context, target, remoteURL string, batch int, run bootstrapRunner) error {
@@ -312,7 +316,7 @@ func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod,
 	case strings.Contains(msg, "returned error: 403"):
 		return "", transport.ErrAuthorizationFailed
 	case strings.Contains(msg, "request for unadvertised object"), strings.Contains(msg, "not our ref"):
-		return "", errors.New("remote no longer serves a pinned batched clone object")
+		return "", errors.New("remote no longer serves a pinned Git object")
 	default:
 		if auth != nil {
 			// Do not echo arbitrary subprocess/remote output when using a token.
