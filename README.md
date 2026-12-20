@@ -113,9 +113,11 @@ requires `useCache: true`, `depth: 0`, native Git on `PATH`, and a remote that
 supports Git protocol v2, shallow fetches, `blob:none` filtering, and fetching pinned object IDs. Existing or restored
 code caches and Wiki sync are unchanged. Successful batches are kept in the
 repository's `code-bootstrap` directory and reused on the next sync. The first
-fetch and subsequent history fetches omit file contents. Then missing objects
-are fetched in groups of up to 64; a group interrupted by EOF is split into
-smaller groups. Successful object groups are not fetched again on restart.
+fetch and subsequent history fetches omit file contents. Missing objects are
+then fetched in batches starting at 64. After three consecutive successes, the
+batch size doubles up to 256 objects. An EOF in a multi-object batch halves the
+attempted batch size and resets the success count. Successful batches are not
+fetched again on restart.
 The code cache and archive are not published until all reachable objects are
 present and connectivity has been verified without partial-clone allowances.
 Neither the commit depth nor the object count caps transfer bytes; a single

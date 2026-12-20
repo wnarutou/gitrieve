@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -137,4 +138,54 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, markers, "the published repository must not rely on a remote for any objects")
 	require.FileExists(t, filepath.Join(target, ".git", pendingSyncFile))
+}
+
+func TestHydrateBootstrapObjectsAdaptsBatchSize(t *testing.T) {
+	const objectCount = 1841
+	objects := make([]string, objectCount)
+	var listing strings.Builder
+	for i := range objects {
+		objects[i] = fmt.Sprintf("%040x", i+1)
+		fmt.Fprintln(&listing, "?"+objects[i])
+	}
+
+	var batches []int
+	saved := 0
+	run := func(_ context.Context, _ string, args ...string) (string, error) {
+		switch bootstrapCommand(args) {
+		case "rev-list":
+			if len(batches) == 0 {
+				return listing.String(), nil
+			}
+			require.Equal(t, objectCount, saved, "must have saved every object before verification")
+			return "", nil
+		case "fetch":
+			sep := slices.Index(args, "--")
+			require.NotEqual(t, -1, sep)
+			wants := args[sep+2:]
+			require.NotEmpty(t, wants)
+			end := saved + len(wants)
+			require.LessOrEqual(t, end, objectCount)
+			require.Equal(t, objects[saved:end], wants, "retry only objects not yet saved")
+			batches = append(batches, len(wants))
+			if len(batches) == 3 {
+				return "", io.ErrUnexpectedEOF
+			}
+			saved = end
+			return "", nil
+		default:
+			t.Fatalf("unexpected Git command: %v", args)
+			return "", nil
+		}
+	}
+
+	require.NoError(t, hydrateBootstrapObjects(context.Background(), t.TempDir(), "https://example.com/repo", run))
+	require.Equal(t, []int{
+		64, 64, 64, // The third batch is interrupted, resetting the success streak.
+		32, 32, 32,
+		64, 64, 64,
+		128, 128, 128,
+		256, 256, 256, 256, // Stay at the cap after three successes.
+		17,
+	}, batches)
 }
