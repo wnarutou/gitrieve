@@ -16,7 +16,10 @@ import (
 )
 
 const (
-	bootstrapObjectBatch = 64
+	bootstrapInitialObjectBatch = 64
+	// Bound retry work and the number of object IDs passed on the command line.
+	bootstrapMaxObjectBatch    = 256
+	bootstrapObjectGrowthAfter = 3
 	// This deliberately unmatched ref glob gives Git an empty negotiation tip
 	// set, including on versions that don't support the noop negotiator. If we
 	// advertise our commits as haves, servers can assume their blobs are also
@@ -63,13 +66,14 @@ func hydrateBootstrapObjects(ctx context.Context, stage, remoteURL string, run b
 	if err != nil || len(missing) == 0 {
 		return err
 	}
-	ui.Printf("Git initial clone: %d missing objects; fetching in batches of up to %d", len(missing), bootstrapObjectBatch)
-	for completed, limit := 0, bootstrapObjectBatch; completed < len(missing); {
+	ui.Printf("Git initial clone: %d missing objects; fetching in adaptive batches (starting at %d, max %d)", len(missing), bootstrapInitialObjectBatch, bootstrapMaxObjectBatch)
+	for completed, limit, successes := 0, bootstrapInitialObjectBatch, 0; completed < len(missing); {
 		size := min(limit, len(missing)-completed)
 		args := append([]string{"-c", "protocol.version=2", "fetch", bootstrapNoHaves, "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--", remoteURL}, missing[completed:completed+size]...)
 		if _, err := run(ctx, stage, args...); err != nil {
 			if errors.Is(err, io.ErrUnexpectedEOF) && size > 1 {
 				limit = size / 2
+				successes = 0
 				ui.Printf("Git initial clone: interrupted object batch; reducing batch size to %d", limit)
 				continue
 			}
@@ -77,6 +81,15 @@ func hydrateBootstrapObjects(ctx context.Context, stage, remoteURL string, run b
 		}
 		completed += size
 		ui.Printf("Git initial clone: object batch saved (%d/%d missing objects fetched this run)", completed, len(missing))
+		if limit == bootstrapMaxObjectBatch || len(missing)-completed <= limit {
+			continue
+		}
+		successes++
+		if successes == bootstrapObjectGrowthAfter {
+			limit = min(limit*2, bootstrapMaxObjectBatch)
+			successes = 0
+			ui.Printf("Git initial clone: consecutive object batches saved; increasing batch size to %d", limit)
+		}
 	}
 	remaining, err := missingBootstrapObjects(ctx, stage, run)
 	if err != nil {
