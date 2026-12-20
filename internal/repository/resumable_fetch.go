@@ -144,7 +144,7 @@ func (f *resumableFetch) fetch(ctx context.Context, repo *git.Repository, remote
 		seed = append(seed, "--negotiation-tip="+head.Hash().String())
 	}
 	seed = append(seed, "--", remoteURL)
-	for limit := bootstrapObjectBatch; len(missing) > 0; {
+	for limit := bootstrapInitialObjectBatch; len(missing) > 0; {
 		size := min(limit, len(missing))
 		ui.Printf("Git resumable fetch: fetching commit/tree data for %d tip(s)", size)
 		args := append(slices.Clone(seed), missing[:size]...)

@@ -67,7 +67,7 @@ func testResumableFetchRestart(t *testing.T, rewrite bool) {
 	w, err := f.remote.Worktree()
 	require.NoError(t, err)
 	var blobs []plumbing.Hash
-	for i := 0; i < bootstrapObjectBatch+6; i++ {
+	for i := 0; i < bootstrapInitialObjectBatch+6; i++ {
 		name := fmt.Sprintf("new-%d.txt", i)
 		require.NoError(t, os.WriteFile(filepath.Join(f.remoteDir, name), []byte(name), 0600))
 		oid, err := w.Add(name)
@@ -108,7 +108,7 @@ func testResumableFetchRestart(t *testing.T, rewrite bool) {
 	require.Equal(t, 2, network.calls)
 	requireRefHash(t, f.local, "refs/heads/main", f.base)
 	requireRefHash(t, f.local, "refs/remotes/origin/main", f.base)
-	require.Len(t, batches[0], bootstrapObjectBatch)
+	require.Len(t, batches[0], bootstrapInitialObjectBatch)
 	require.Len(t, batches[len(batches)-1], 1, "an interrupted batch is split down to one object")
 	require.DirExists(t, f.localDir+fetchStageSuffix)
 	require.NoFileExists(t, filepath.Join(f.localDir, "new-0.txt"))
