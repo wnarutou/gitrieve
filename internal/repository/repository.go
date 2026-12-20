@@ -277,7 +277,11 @@ func Sync(ctx context.Context, repo typedef.Repository, iswiki bool, storages []
 	}
 	accounts.restrictRemote(remote.Config().URLs)
 
-	branchesUpdated, err := syncBranches(syncCtx, gitRepo, allBranches, progress, accounts, component)
+	var batchFetch *resumableFetch
+	if useCache && !iswiki {
+		batchFetch = &resumableFetch{cacheDir: gitDir, run: nativeGitRunner(accounts, "resumable fetch batch")}
+	}
+	branchesUpdated, err := syncBranches(syncCtx, gitRepo, allBranches, progress, accounts, component, batchFetch)
 	if err != nil {
 		ui.Errorf("Error synchronizing branches, %s", err)
 		return err

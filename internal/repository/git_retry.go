@@ -18,7 +18,21 @@ func isGitEOF(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+// Joined errors can include an EOF alongside a local recovery failure.
+// Neither a retry nor another transport is safe until that failure is resolved.
+func retryableGitEOF(err error) bool {
+	return isGitEOF(err) &&
+		!errors.Is(err, errCloneCleanup) && !errors.Is(err, errManagedIndexRecovery) &&
+		!errors.Is(err, errManagedWorktreeRecovery) && !errors.Is(err, errPackCleanup) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		!gitAccountError(err) && !errors.Is(err, transport.ErrEmptyRemoteRepository)
+}
+
 func retryGitEOF(ctx context.Context, operation string, run func() error) error {
+	return retryGitEOFUntil(ctx, operation, run, nil)
+}
+
+func retryGitEOFUntil(ctx context.Context, operation string, run func() error, stop func() bool) error {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -27,13 +41,7 @@ func retryGitEOF(ctx context.Context, operation string, run func() error) error 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// Joined errors may include an EOF alongside a local recovery failure.
-		// Retrying is unsafe until that local failure has been resolved.
-		if !isGitEOF(err) || attempt == gitEOFRetries ||
-			errors.Is(err, errCloneCleanup) || errors.Is(err, errManagedIndexRecovery) ||
-			errors.Is(err, errManagedWorktreeRecovery) || errors.Is(err, errPackCleanup) ||
-			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-			errors.Is(err, transport.ErrAuthenticationRequired) || errors.Is(err, transport.ErrAuthorizationFailed) {
+		if !retryableGitEOF(err) || (stop != nil && stop()) || attempt == gitEOFRetries {
 			return err
 		}
 		delay := time.Second << attempt

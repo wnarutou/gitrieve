@@ -27,9 +27,9 @@ import (
 // the remote transport with an embedded Git server and injected failures.
 type eofTestTransport struct {
 	transport.Transport
-	calls             int
-	fail              func(int) error
-	truncateFirstPack bool
+	calls            int
+	fail             func(int) error
+	truncatePackCall int
 }
 
 func (c *eofTestTransport) NewUploadPackSession(ep *transport.Endpoint, auth transport.AuthMethod) (transport.UploadPackSession, error) {
@@ -38,7 +38,7 @@ func (c *eofTestTransport) NewUploadPackSession(ep *transport.Endpoint, auth tra
 		return nil, err
 	}
 	session, err := c.Transport.NewUploadPackSession(ep, auth)
-	if err == nil && c.truncateFirstPack && c.calls == 1 {
+	if err == nil && c.calls == c.truncatePackCall {
 		return &truncatedPackSession{session}, nil
 	}
 	return session, err
@@ -177,7 +177,7 @@ func TestSyncRetriesTruncatedClonePack(t *testing.T) {
 	for _, wiki := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wiki=%t", wiki), func(t *testing.T) {
 			repo, cacheDir, remote := setupEOFSync(t, wiki, func(int) error { return nil })
-			remote.truncateFirstPack = true
+			remote.truncatePackCall = 1
 			require.NoError(t, Sync(context.Background(), repo, wiki, nil))
 			require.Equal(t, 4, remote.calls)
 			contents, err := os.ReadFile(filepath.Join(cacheDir, "Home.md"))

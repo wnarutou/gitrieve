@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,7 +40,7 @@ func missingBootstrapObjects(ctx context.Context, stage string, run bootstrapRun
 	// without asking Git's promisor remote to fetch them implicitly.
 	out, err := run(ctx, stage, "rev-list", "--objects", "--all", "--no-object-names", "--missing=print")
 	if err != nil {
-		return nil, fmt.Errorf("list missing initial clone objects: %w", err)
+		return nil, fmt.Errorf("list missing Git objects: %w", err)
 	}
 	var missing []string
 	for len(out) > 0 {
@@ -59,31 +58,35 @@ func missingBootstrapObjects(ctx context.Context, stage string, run bootstrapRun
 }
 
 func hydrateBootstrapObjects(ctx context.Context, stage, remoteURL string, run bootstrapRunner) error {
+	return hydrateGitObjects(ctx, stage, remoteURL, "initial clone", run)
+}
+
+func hydrateGitObjects(ctx context.Context, stage, remoteURL, phase string, run bootstrapRunner) error {
 	missing, err := missingBootstrapObjects(ctx, stage, run)
 	if err != nil || len(missing) == 0 {
 		return err
 	}
-	ui.Printf("Git initial clone: %d missing objects; fetching in batches of up to %d", len(missing), bootstrapObjectBatch)
+	ui.Printf("Git %s: %d missing objects; fetching in batches of up to %d", phase, len(missing), bootstrapObjectBatch)
 	for completed, limit := 0, bootstrapObjectBatch; completed < len(missing); {
 		size := min(limit, len(missing)-completed)
 		args := append([]string{"-c", "protocol.version=2", "fetch", bootstrapNoHaves, "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--", remoteURL}, missing[completed:completed+size]...)
 		if _, err := run(ctx, stage, args...); err != nil {
-			if errors.Is(err, io.ErrUnexpectedEOF) && size > 1 {
+			if retryableGitEOF(err) && size > 1 {
 				limit = size / 2
-				ui.Printf("Git initial clone: interrupted object batch; reducing batch size to %d", limit)
+				ui.Printf("Git %s: interrupted object batch; reducing batch size to %d", phase, limit)
 				continue
 			}
-			return fmt.Errorf("fetch initial clone objects (previous batches retained): %w", err)
+			return fmt.Errorf("fetch %s objects (previous batches retained): %w", phase, err)
 		}
 		completed += size
-		ui.Printf("Git initial clone: object batch saved (%d/%d missing objects fetched this run)", completed, len(missing))
+		ui.Printf("Git %s: object batch saved (%d/%d missing objects fetched this run)", phase, completed, len(missing))
 	}
 	remaining, err := missingBootstrapObjects(ctx, stage, run)
 	if err != nil {
 		return err
 	}
 	if len(remaining) != 0 {
-		return fmt.Errorf("initial clone is still incomplete: %d reachable objects missing", len(remaining))
+		return fmt.Errorf("%s is still incomplete: %d reachable objects missing", phase, len(remaining))
 	}
 	return nil
 }

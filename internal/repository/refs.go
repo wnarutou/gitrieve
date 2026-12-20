@@ -64,7 +64,7 @@ func completeBranchSync(repo *git.Repository) error {
 // Archive refs are additive: even a tracking-only branch or a force-pushed tip
 // remains reachable. Only conflicting tracking names may be removed, and only
 // after their durable archive refs have been verified.
-func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, progress io.Writer, accounts *gitAccounts, component string) (bool, error) {
+func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, progress io.Writer, accounts *gitAccounts, component string, batchFetch *resumableFetch) (bool, error) {
 	remote, err := repo.Remote("origin")
 	if err != nil {
 		return false, err
@@ -77,6 +77,7 @@ func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, p
 
 	var defaultBranch plumbing.ReferenceName
 	var branches []plumbing.ReferenceName
+	tips := make(map[plumbing.ReferenceName]plumbing.Hash)
 	for _, ref := range advertised {
 		if ref.Name() == plumbing.HEAD {
 			defaultBranch = ref.Target()
@@ -86,6 +87,7 @@ func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, p
 				return false, err
 			}
 			branches = append(branches, ref.Name())
+			tips[ref.Name()] = ref.Hash()
 		}
 	}
 	sort.Slice(branches, func(i, j int) bool { return branches[i] < branches[j] })
@@ -169,21 +171,52 @@ func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, p
 		for _, branch := range branches {
 			specs = append(specs, config.RefSpec("+"+branch.String()+":"+originRefPrefix+branch.Short()))
 		}
-		ui.Printf("Sync phase: Git fetch started")
-		err = accounts.do(ctx, func(auth transport.AuthMethod) error {
-			return retryGitEOF(ctx, component+" fetch", func() error {
-				// A failed previous attempt may have updated some tracking refs.
-				// Protect those tips too before a retry or account fallback fetch.
-				if _, err := archiveTrackingRefs(ctx, repo); err != nil {
-					return err
-				}
-				fetchErr := repo.FetchContext(ctx, &git.FetchOptions{RemoteName: "origin", RefSpecs: specs, Force: true, Progress: progress, Auth: auth})
-				if store, ok := repo.Storer.(interface{ operationError(error) error }); ok {
-					return store.operationError(fetchErr)
-				}
-				return fetchErr
+		resume, pendingErr := batchFetch.pending()
+		if pendingErr != nil {
+			return changed, pendingErr
+		}
+		var fallbackErr error
+		var fetchErr error
+		if !resume {
+			ui.Printf("Sync phase: Git fetch started")
+			fetchErr = accounts.do(ctx, func(auth transport.AuthMethod) error {
+				return retryGitEOFUntil(ctx, component+" fetch", func() error {
+					// Protect old tips before a retry or account fallback fetch.
+					if _, err := archiveTrackingRefs(ctx, repo); err != nil {
+						return err
+					}
+					fetchErr := repo.FetchContext(ctx, &git.FetchOptions{RemoteName: "origin", RefSpecs: specs, Force: true, Progress: progress, Auth: auth})
+					if store, ok := repo.Storer.(interface{ operationError(error) error }); ok {
+						return store.operationError(fetchErr)
+					}
+					return fetchErr
+				}, func() bool {
+					resume, fallbackErr = batchFetch.canSwitch(repo, branches, tips)
+					return resume || fallbackErr != nil
+				})
 			})
-		})
+		}
+		if fallbackErr != nil {
+			return changed, fmt.Errorf("prepare resumable fetch: %w", fallbackErr)
+		}
+		if resume {
+			if fetchErr != nil {
+				ui.Printf("Git code fetch interrupted by EOF; switching to resumable fetch")
+			} else {
+				ui.Printf("Git code fetch: resuming saved batches")
+			}
+			// A failed fetch may have moved some of the tracking refs before
+			// returning an error. Preserve them before publishing staged refs.
+			if _, err := archiveTrackingRefs(ctx, repo); err != nil {
+				return changed, err
+			}
+			err = batchFetch.fetch(ctx, repo, remote.Config().URLs[0], branches, tips)
+			if err != nil {
+				return changed, fmt.Errorf("resumable code fetch (previous batches retained): %w", err)
+			}
+		} else {
+			err = fetchErr
+		}
 		// Only standalone Git reference errors are recoverable. A joined local
 		// storage/cleanup failure must remain fatal even if a ref is missing.
 		_, missing := err.(git.NoMatchingRefSpecError)
@@ -194,19 +227,19 @@ func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, p
 		if listErr != nil {
 			return changed, fmt.Errorf("recheck remote branches: %w", listErr)
 		}
-		available := make(map[plumbing.ReferenceName]bool)
+		available := make(map[plumbing.ReferenceName]plumbing.Hash)
 		var freshDefault plumbing.ReferenceName
 		for _, ref := range fresh {
 			if ref.Name() == plumbing.HEAD {
 				freshDefault = ref.Target()
 			}
 			if ref.Name().IsBranch() && ref.Type() == plumbing.HashReference {
-				available[ref.Name()] = true
+				available[ref.Name()] = ref.Hash()
 			}
 		}
 		remaining := make([]plumbing.ReferenceName, 0, len(branches))
 		for _, branch := range branches {
-			if available[branch] {
+			if _, ok := available[branch]; ok {
 				remaining = append(remaining, branch)
 			} else {
 				ui.Printf("Keeping local history for branch %s: branch no longer exists upstream; skipping fetch.", branch.Short())
@@ -217,6 +250,7 @@ func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, p
 			break
 		}
 		branches = remaining
+		tips = available
 		for _, branch := range branches {
 			if branch == freshDefault {
 				defaultBranch = freshDefault
