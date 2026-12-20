@@ -9,11 +9,57 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNativeBootstrapHistoryRunnerAdaptsDepth(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		option      string
+		depth       int
+		failure     error
+		wantErr     error
+		wantDepth   int
+		interrupted bool
+		flags       []string
+	}{
+		{"seed reaches last retry", "--depth=", 50, io.ErrUnexpectedEOF, nil, 6, true,
+			[]string{"--depth=50", "--depth=25", "--depth=12", "--depth=6"}},
+		{"minimum depth and exhaustion", "--depth=", 2, io.EOF, io.EOF, 1, true,
+			[]string{"--depth=2", "--depth=1", "--depth=1", "--depth=1"}},
+		{"auth error", "--depth=", 50, transport.ErrAuthenticationRequired, transport.ErrAuthenticationRequired, 50, false,
+			[]string{"--depth=50"}},
+		{"deepening recovers", "--deepen=", 50, io.ErrUnexpectedEOF, nil, 25, true,
+			[]string{"--deepen=50", "--deepen=25"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var flags []string
+			run := nativeBootstrapHistoryRunner(&gitAccounts{tokens: []string{""}},
+				func(_ context.Context, _ string, _ transport.AuthMethod, args ...string) (string, error) {
+					flags = append(flags, args[1])
+					if len(flags) == len(tt.flags) {
+						return "", tt.wantErr
+					}
+					return "", tt.failure
+				})
+			depth, interrupted, err := run(context.Background(), t.TempDir(), tt.depth, func(depth int) []string {
+				return []string{"fetch", tt.option + strconv.Itoa(depth)}
+			})
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, tt.flags, flags)
+			require.Equal(t, tt.interrupted, interrupted)
+			if err == nil {
+				require.Equal(t, tt.wantDepth, depth)
+			}
+		})
+	}
+}
 
 func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
@@ -35,7 +81,8 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(source, fmt.Sprintf("object-%d", i)), []byte(fmt.Sprintf("unique content %d", i)), 0600))
 	}
 	localGit(source, "add", ".")
-	for i := 1; i <= 8; i++ {
+	const commitCount = 14
+	for i := 1; i <= commitCount; i++ {
 		require.NoError(t, os.WriteFile(filepath.Join(source, "file"), []byte(fmt.Sprint(i)), 0600))
 		localGit(source, "add", "file")
 		localGit(source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", fmt.Sprint(i))
@@ -53,35 +100,44 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 	remote := (&url.URL{Scheme: "file", Path: sourcePath}).String()
 	target := filepath.Join(t.TempDir(), "code")
 	stage := target + bootstrapSuffix
-	var depths, deepenings int
+	const batch = 3
+	var depths, deepenings []string
 	fail := true
 	failObjects := false
 	var objectBatches [][]string
 	checkpoint := []byte(nil)
+	fetchHistory := nativeBootstrapHistoryRunner(&gitAccounts{tokens: []string{""}},
+		func(ctx context.Context, dir string, auth transport.AuthMethod, args ...string) (string, error) {
+			for _, arg := range args {
+				if strings.HasPrefix(arg, "--depth=") {
+					depths = append(depths, arg)
+					if len(depths) == 1 {
+						return "", io.ErrUnexpectedEOF
+					}
+				}
+				if strings.HasPrefix(arg, "--deepen=") {
+					deepenings = append(deepenings, arg)
+					if fail {
+						switch len(deepenings) {
+						case 2, 7: // Interrupt a streak at depth 1, then interrupt the first depth-3 attempt.
+							return "", io.ErrUnexpectedEOF
+						case 10:
+							var err error
+							checkpoint, err = os.ReadFile(filepath.Join(stage, ".git", "shallow"))
+							require.NoError(t, err)
+							return "", transport.ErrAuthorizationFailed
+						}
+					} else if len(deepenings) == 11 {
+						data, err := os.ReadFile(filepath.Join(stage, ".git", "shallow"))
+						require.NoError(t, err)
+						require.Equal(t, checkpoint, data)
+					}
+				}
+			}
+			return runBootstrapGit(ctx, dir, auth, args...)
+		})
 	run := func(ctx context.Context, dir string, args ...string) (string, error) {
-		depthFetch := false
-		for _, arg := range args {
-			if strings.HasPrefix(arg, "--depth=") {
-				depths++
-				depthFetch = true
-			}
-			if strings.HasPrefix(arg, "--deepen=") {
-				deepenings++
-				depthFetch = true
-				if fail && deepenings == 2 {
-					var err error
-					checkpoint, err = os.ReadFile(filepath.Join(stage, ".git", "shallow"))
-					require.NoError(t, err)
-					return "", io.ErrUnexpectedEOF
-				}
-				if !fail && deepenings == 3 {
-					data, err := os.ReadFile(filepath.Join(stage, ".git", "shallow"))
-					require.NoError(t, err)
-					require.Equal(t, checkpoint, data)
-				}
-			}
-		}
-		if bootstrapCommand(args) == "fetch" && !depthFetch {
+		if bootstrapCommand(args) == "fetch" {
 			require.Contains(t, args, bootstrapNoHaves)
 			require.Contains(t, args, "protocol.version=2")
 			// Explicit missing-object wants follow the URL after "--".
@@ -97,11 +153,13 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 		}
 		return runBootstrapGit(ctx, dir, nil, args...)
 	}
-	err := batchedClone(ctx, target, remote, 1, run)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	err := batchedClone(ctx, target, remote, batch, run, fetchHistory)
+	require.ErrorIs(t, err, transport.ErrAuthorizationFailed)
 	require.NoDirExists(t, target, "a shallow checkpoint must not become the real code cache")
-	require.Equal(t, 1, depths)
-	require.Equal(t, 2, deepenings)
+	require.Equal(t, []string{"--depth=3", "--depth=1"}, depths)
+	require.Equal(t, []string{"--deepen=1", "--deepen=1", "--deepen=1", "--deepen=1",
+		"--deepen=2", "--deepen=2", "--deepen=3", "--deepen=1", "--deepen=1", "--deepen=2"}, deepenings)
+	firstRunAttempts := len(deepenings)
 	seed, err := os.ReadFile(filepath.Join(stage, ".git", "shallow"))
 	require.NoError(t, err)
 	require.NotEmpty(t, seed)
@@ -110,28 +168,30 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 
 	// A normal upstream advance must not change the pinned snapshot being
 	// deepened. The usual branch sync will fetch the new tip after promotion.
-	require.NoError(t, os.WriteFile(filepath.Join(source, "file"), []byte("9"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(source, "file"), []byte("new tip"), 0600))
 	localGit(source, "add", "file")
-	localGit(source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "9")
+	localGit(source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "new tip")
 
 	fail = false
 	failObjects = true
-	require.ErrorIs(t, batchedClone(ctx, target, remote, 1, run), io.ErrUnexpectedEOF)
+	require.ErrorIs(t, batchedClone(ctx, target, remote, batch, run, fetchHistory), io.ErrUnexpectedEOF)
 	require.NoDirExists(t, target, "complete history alone must not publish a cache with missing files")
+	require.Greater(t, len(deepenings), firstRunAttempts)
+	require.Equal(t, "--deepen=1", deepenings[firstRunAttempts], "restart at the saved seed depth")
 	require.Greater(t, len(objectBatches), 2)
 	require.Len(t, objectBatches[len(objectBatches)-1], 1, "an interrupted group is reduced down to one object")
 	attempted := len(objectBatches)
 	failObjects = false
-	require.NoError(t, batchedClone(ctx, target, remote, 1, run))
+	require.NoError(t, batchedClone(ctx, target, remote, batch, run, fetchHistory))
 	require.Greater(t, len(objectBatches), attempted)
 	require.Equal(t, objectBatches[1], objectBatches[attempted], "restart must skip the completed object batch")
-	require.Equal(t, 1, depths, "a restarted sync must not repeat the shallow seed fetch")
+	require.Equal(t, []string{"--depth=3", "--depth=1"}, depths, "a restarted sync must not repeat the shallow seed fetch")
 	require.NoDirExists(t, stage)
 	require.Equal(t, "false", localGit(target, "rev-parse", "--is-shallow-repository"))
-	require.Equal(t, "8", localGit(target, "rev-list", "--count", "HEAD"))
+	require.Equal(t, strconv.Itoa(commitCount), localGit(target, "rev-list", "--count", "HEAD"))
 	require.Equal(t, "6", localGit(target, "rev-list", "--count", "refs/remotes/origin/other"))
 	require.Equal(t, "2", localGit(target, "rev-list", "--count", "refs/tags/old"))
-	require.Equal(t, "8", localGit(target, "show", "HEAD:file"))
+	require.Equal(t, strconv.Itoa(commitCount), localGit(target, "show", "HEAD:file"))
 	require.Equal(t, "unique content 139", localGit(target, "show", "HEAD:object-139"))
 	require.Equal(t, "+refs/heads/*:refs/remotes/origin/*", localGit(target, "config", "--get", "remote.origin.fetch"))
 	markers, err := filepath.Glob(filepath.Join(target, ".git", "objects", "pack", "*.promisor"))

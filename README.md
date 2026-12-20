@@ -113,7 +113,11 @@ requires `useCache: true`, `depth: 0`, native Git on `PATH`, and a remote that
 supports Git protocol v2, shallow fetches, `blob:none` filtering, and fetching pinned object IDs. Existing or restored
 code caches and Wiki sync do not use `cloneBatchSize`. Successful batches are kept in the
 repository's `code-bootstrap` directory and reused on the next sync. The first
-fetch and subsequent history fetches omit file contents. Missing objects are
+fetch and subsequent history fetches omit file contents. On EOF, each retry
+halves the fetch depth (rounded down, minimum 1), with up to three retries.
+History fetches start at the successful seed depth, including on resume, and
+double after two consecutive successful history batches, up to `cloneBatchSize`.
+An EOF resets the streak. Missing objects are
 then fetched in batches starting at 64. After three consecutive successes, the
 batch size doubles up to 256 objects. An EOF in a multi-object batch halves the
 attempted batch size and resets the success count. Successful batches are not

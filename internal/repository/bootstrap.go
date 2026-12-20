@@ -24,13 +24,15 @@ import (
 )
 
 const (
-	bootstrapSuffix = "-bootstrap"
-	bootstrapSeed   = "gitrieve-bootstrap-seed"
-	bootstrapRefs   = "gitrieve-bootstrap-refs"
-	bootstrapRemote = "gitrieve-bootstrap"
+	bootstrapSuffix             = "-bootstrap"
+	bootstrapSeed               = "gitrieve-bootstrap-seed"
+	bootstrapRefs               = "gitrieve-bootstrap-refs"
+	bootstrapRemote             = "gitrieve-bootstrap"
+	bootstrapHistoryGrowthAfter = 2
 )
 
 type bootstrapRunner func(ctx context.Context, dir string, args ...string) (string, error)
+type bootstrapHistoryRunner func(ctx context.Context, dir string, depth int, args func(int) []string) (usedDepth int, interrupted bool, err error)
 
 // bootstrapClone uses native Git while the unpublished repository is shallow
 // or missing blobs. The managed checkout takes over only after verification.
@@ -38,7 +40,8 @@ func bootstrapClone(ctx context.Context, target, remoteURL string, batch int, ac
 	if _, err := exec.LookPath("git"); err != nil {
 		return fmt.Errorf("cloneBatchSize requires native Git on PATH: %w", err)
 	}
-	return batchedClone(ctx, target, remoteURL, batch, nativeGitRunner(accounts, "initial clone batch"))
+	return batchedClone(ctx, target, remoteURL, batch, nativeGitRunner(accounts, "initial clone batch"),
+		nativeBootstrapHistoryRunner(accounts, runBootstrapGit))
 }
 
 func nativeGitRunner(accounts *gitAccounts, phase string) bootstrapRunner {
@@ -65,7 +68,24 @@ func nativeGitRunner(accounts *gitAccounts, phase string) bootstrapRunner {
 	}
 }
 
-func batchedClone(ctx context.Context, target, remoteURL string, batch int, run bootstrapRunner) error {
+func nativeBootstrapHistoryRunner(accounts *gitAccounts, run func(context.Context, string, transport.AuthMethod, ...string) (string, error)) bootstrapHistoryRunner {
+	return func(ctx context.Context, dir string, depth int, args func(int) []string) (int, bool, error) {
+		interrupted := false
+		err := accounts.do(ctx, func(auth transport.AuthMethod) error {
+			return retryGitEOF(ctx, "initial clone batch", func() error {
+				_, err := run(ctx, dir, auth, args(depth)...)
+				if retryableGitEOF(err) {
+					depth = max(1, depth/2)
+					interrupted = true
+				}
+				return err
+			})
+		})
+		return depth, interrupted, err
+	}
+}
+
+func batchedClone(ctx context.Context, target, remoteURL string, batch int, run bootstrapRunner, fetchHistory bootstrapHistoryRunner) error {
 	stage := target + bootstrapSuffix
 	if err := os.MkdirAll(stage, 0700); err != nil {
 		return err
@@ -95,8 +115,9 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 		return errors.New("batched clone staging repository belongs to another origin")
 	}
 
+	depth := batch
 	seedMarker := filepath.Join(stage, ".git", bootstrapSeed)
-	_, err = os.Stat(seedMarker)
+	seedDepth, err := os.ReadFile(seedMarker)
 	if os.IsNotExist(err) {
 		advertised, err := run(ctx, stage, "ls-remote", "--symref", "--", remoteURL, "HEAD")
 		if err != nil {
@@ -117,21 +138,28 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 		if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, branch)); err != nil {
 			return err
 		}
-		ui.Printf("Git initial clone: fetching commit/tree seed (depth %d)", batch)
-		if _, err := run(ctx, stage, "fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--depth="+strconv.Itoa(batch), "--", remoteURL,
-			"+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"); err != nil {
+		depth, _, err = fetchHistory(ctx, stage, depth, func(depth int) []string {
+			ui.Printf("Git initial clone: fetching commit/tree seed (depth %d)", depth)
+			return []string{"fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--depth=" + strconv.Itoa(depth), "--", remoteURL,
+				"+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"}
+		})
+		if err != nil {
 			return fmt.Errorf("fetch initial clone seed: %w", err)
 		}
 		if _, err := repo.Reference(plumbing.ReferenceName(originRefPrefix+branch.Short()), false); err != nil {
 			return fmt.Errorf("find staged default branch: %w", err)
 		}
-		if err := os.WriteFile(seedMarker, nil, 0600); err != nil {
+		if err := os.WriteFile(seedMarker, []byte(strconv.Itoa(depth)), 0600); err != nil {
 			return err
 		}
 		ui.Printf("Git initial clone: seed saved")
 	} else if err != nil {
 		return err
 	} else {
+		// Older checkpoints only record that the seed finished, not its depth.
+		if saved, err := strconv.Atoi(string(seedDepth)); err == nil && saved > 0 {
+			depth = min(depth, saved)
+		}
 		ui.Printf("Git initial clone: resuming saved batches")
 	}
 
@@ -149,10 +177,13 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 			return err
 		}
 	}
-	for len(previous) != 0 {
-		ui.Printf("Git initial clone: fetching next %d commits per history", batch)
-		if _, err := run(ctx, stage, "-c", "include.path="+refsPath,
-			"fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--deepen="+strconv.Itoa(batch), "--", bootstrapRemote); err != nil {
+	for successes := 0; len(previous) != 0; {
+		usedDepth, interrupted, err := fetchHistory(ctx, stage, depth, func(depth int) []string {
+			ui.Printf("Git initial clone: fetching next %d commits per history", depth)
+			return []string{"-c", "include.path=" + refsPath,
+				"fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--deepen=" + strconv.Itoa(depth), "--", bootstrapRemote}
+		})
+		if err != nil {
 			return fmt.Errorf("deepen initial clone (previous batches retained): %w", err)
 		}
 		next, err := shallowBoundaries(shallowPath)
@@ -164,6 +195,18 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 		}
 		previous = next
 		ui.Printf("Git initial clone: batch saved (%d shallow boundaries remain)", len(next))
+		depth = usedDepth
+		if interrupted {
+			successes = 0
+		}
+		if len(next) != 0 && depth < batch {
+			successes++
+			if successes == bootstrapHistoryGrowthAfter {
+				depth += min(depth, batch-depth)
+				successes = 0
+				ui.Printf("Git initial clone: consecutive history batches saved; increasing depth to %d", depth)
+			}
+		}
 	}
 	if err := os.Remove(refsPath); err != nil && !os.IsNotExist(err) {
 		return err
