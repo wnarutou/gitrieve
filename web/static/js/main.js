@@ -197,7 +197,7 @@ function renderApp() {
 
 window.addEventListener('hashchange', renderApp);
 
-const repositoryHealthValues = ['healthy', 'failed', 'overdue', 'stuck', 'never_synced', 'cancelled', 'pending', 'running', 'syncing'];
+const repositoryHealthValues = ['healthy', 'failed', 'overdue', 'stuck', 'never_synced', 'never_succeeded', 'cancelled', 'pending', 'running', 'syncing'];
 const repositorySortValues = ['attention', 'name', 'last_attempt', 'last_success', 'next_run'];
 
 function isActiveRepositoryRoute(routeEpoch) {
@@ -711,7 +711,7 @@ function bulkRetryAttemptIsCurrent(attempt) {
 
 function canRetryFilteredRepositories() {
     return state.reposHealth === 'failed' || state.reposHealth === 'cancelled' ||
-        state.reposHealth === 'overdue' || state.reposOverdue;
+        state.reposHealth === 'overdue' || state.reposHealth === 'never_succeeded' || state.reposOverdue;
 }
 
 async function retryFilteredRepositories(attempt, retryAfterConflict) {
@@ -772,6 +772,7 @@ async function renderRepositories(expectedRouteEpoch) {
     if (renderSerial !== state.reposRenderSerial || !isActiveRepositoryRoute(routeEpoch)) return;
     const repos = (data && data.repositories) || [];
     const total = (data && data.total) || 0;
+    const retryCount = (data && data.retry_eligible_count) || 0;
     const pages = Math.max(1, Math.ceil(total / 20));
     const validPage = normalizePage(state.reposPage, pages);
     if (state.reposPage !== validPage) {
@@ -812,13 +813,13 @@ async function renderRepositories(expectedRouteEpoch) {
             <div class="toolbar-group"><label>Health <select id="repos-health">
                 <option value="">All</option><option value="healthy">Healthy</option><option value="failed">Failed</option>
                 <option value="cancelled">Cancelled</option><option value="overdue">Overdue</option><option value="stuck">Stuck</option>
-                <option value="never_synced">Never synced</option><option value="pending">Pending</option>
-                <option value="running">Running</option><option value="syncing">Syncing</option></select></label>
+                <option value="never_synced">Never synced</option><option value="never_succeeded">Never succeeded</option>
+                <option value="pending">Pending</option><option value="running">Running</option><option value="syncing">Syncing</option></select></label>
                 <label class="checkbox"><input type="checkbox" id="repos-overdue"> Overdue only</label></div>
             <div class="toolbar-group"><label>Sort <select id="repos-sort"><option value="attention">Attention</option>
                 <option value="name">Name</option><option value="last_attempt">Last attempt</option><option value="last_success">Last success</option><option value="next_run">Next run</option></select></label>
                 <label>Direction <select id="repos-direction"><option value="asc">Ascending</option><option value="desc">Descending</option></select></label>
-                ${canRetryFilteredRepositories() ? '<button id="btn-retry-filtered" class="btn btn-danger" ' + (total ? '' : 'disabled') + '>Retry filtered (' + esc(total) + ')</button>' : ''}
+                ${canRetryFilteredRepositories() ? '<button id="btn-retry-filtered" class="btn btn-danger" ' + (retryCount ? '' : 'disabled') + '>Retry filtered (' + esc(retryCount) + ')</button>' : ''}
             </div>
         </div></div>
         <div class="panel repository-table">
@@ -850,7 +851,7 @@ async function renderRepositories(expectedRouteEpoch) {
     })));
     const retry = $('#btn-retry-filtered');
     if (retry) {
-        const retryAttempt = freezeBulkRetryAttempt(repositoryBulkSelector(), total, routeEpoch);
+        const retryAttempt = freezeBulkRetryAttempt(repositoryBulkSelector(), retryCount, routeEpoch);
         retry.addEventListener('click', () => retryFilteredRepositories(retryAttempt, false));
     }
     const prev = $('#pg-prev-repos');

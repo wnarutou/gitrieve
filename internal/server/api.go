@@ -496,16 +496,21 @@ func selectBulkEligible(snapshot []RepositoryOverview, selector BulkJobSelector)
 	})
 	eligible := make([]RepositoryOverview, 0, len(matched))
 	for _, repository := range matched {
-		if repository.Stuck {
-			continue
-		}
-		if repository.LastStatus == string(StatusFailed) ||
-			repository.LastStatus == string(StatusCancelled) || repository.Overdue {
+		if isBulkRetryEligible(repository, selector.Health) {
 			eligible = append(eligible, repository)
 		}
 	}
 	sortRepositorySnapshot(eligible, "name", "asc")
 	return eligible
+}
+
+// isBulkRetryEligible checks a repository that already matches the selector.
+func isBulkRetryEligible(repository RepositoryOverview, health string) bool {
+	if repository.Stuck || repository.LastStatus == string(StatusPending) || repository.LastStatus == string(StatusRunning) {
+		return false
+	}
+	return health == "never_succeeded" || repository.LastStatus == string(StatusFailed) ||
+		repository.LastStatus == string(StatusCancelled) || repository.Overdue
 }
 
 func (a *API) bulkRepositoryEligible(ctx context.Context, runtime *executor.RuntimeConfigSnapshot, repositoryKey string, selector BulkJobSelector, now time.Time) (bool, error) {
@@ -546,17 +551,25 @@ func (a *API) repositoryRunStatsForCandidate(ctx context.Context, repository typ
 			end          sql.NullTime
 			status       string
 			errorMessage sql.NullString
+			hasSuccess   bool
 		)
-		if err := rows.Scan(&id, &repoKey, &start, &end, &status, &errorMessage); err != nil {
+		if err := rows.Scan(&id, &repoKey, &start, &end, &status, &errorMessage, &hasSuccess); err != nil {
 			return nil, err
 		}
-		if _, exists := stats[repoKey]; exists {
+		if entry, exists := stats[repoKey]; exists {
+			// Group candidates already read older runs. Preserve their success
+			// without replacing the member's latest execution.
+			if !entry.HasSuccess && status == string(StatusCompleted) {
+				entry.HasSuccess = true
+				stats[repoKey] = entry
+			}
 			continue
 		}
 		entry := db.RepositoryRunStats{
 			LatestExecutionID: id,
 			LatestStatus:      status,
 			LatestStart:       start,
+			HasSuccess:        hasSuccess || status == string(StatusCompleted),
 			TotalRuns:         1,
 		}
 		if end.Valid {
@@ -577,14 +590,16 @@ func (a *API) repositoryRunStatsForCandidate(ctx context.Context, repository typ
 func repositoryRunStatsQuery(repository typedef.Repository) (string, []interface{}) {
 	key := repository.Key()
 	query := `
-		SELECT id, repo_key, start_time, end_time, status, error_message
-		FROM executions WHERE repo_key = ?
-		ORDER BY repo_key, start_time DESC, id DESC LIMIT 1`
+		SELECT latest.id, latest.repo_key, latest.start_time, latest.end_time, latest.status, latest.error_message,
+		       EXISTS (SELECT 1 FROM executions AS completed_run INDEXED BY idx_executions_repo_status_end
+		               WHERE completed_run.repo_key = latest.repo_key AND completed_run.status = 'completed')
+		FROM executions AS latest WHERE latest.repo_key = ?
+		ORDER BY latest.repo_key, latest.start_time DESC, latest.id DESC LIMIT 1`
 	args := []interface{}{key}
 	if repository.GetType() == typedef.TypeOrg || repository.GetType() == typedef.TypeUser {
 		prefix := key + "/"
 		query = `
-			SELECT id, repo_key, start_time, end_time, status, error_message
+			SELECT id, repo_key, start_time, end_time, status, error_message, 0
 			FROM executions WHERE repo_key >= ? AND repo_key < ?
 			ORDER BY repo_key, start_time DESC, id DESC`
 		args = []interface{}{prefix, key + "0"}
@@ -848,6 +863,12 @@ func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter,
 			result.Summary = summarizeRepositorySnapshot(matched)
 			filtered := filterRepositorySnapshot(matched, filter)
 			result.Total = len(filtered)
+			result.RetryEligibleCount = 0
+			for _, repository := range filtered {
+				if isBulkRetryEligible(repository, filter.Health) {
+					result.RetryEligibleCount++
+				}
+			}
 			if attention {
 				result.Repositories = attentionPage(filtered, filter.Direction, page, limit)
 			} else {
@@ -944,7 +965,7 @@ func parseRepositoryHealthQuery(c *gin.Context) (RepositoryHealthFilter, int, in
 
 func validRepositoryHealth(health string) bool {
 	switch health {
-	case "healthy", "failed", "overdue", "stuck", "never_synced", "cancelled", "pending", "running", "syncing":
+	case "healthy", "failed", "overdue", "stuck", "never_synced", "never_succeeded", "cancelled", "pending", "running", "syncing":
 		return true
 	default:
 		return false

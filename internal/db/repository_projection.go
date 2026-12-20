@@ -234,7 +234,7 @@ const projectedRepositoryQuery = `WITH candidates AS (
   SUM(total_runs) OVER by_key AS total,SUM(success_runs) OVER by_key AS ok,SUM(failed_runs) OVER by_key AS bad
  FROM candidates WINDOW by_key AS (PARTITION BY repo_key)
 )
-SELECT m.latest_id,m.repo_key,m.latest_start,m.latest_end,m.latest_status,NULL,t.last_success,m.total,m.ok,m.bad
+SELECT m.latest_id,m.repo_key,m.latest_start,m.latest_end,m.latest_status,NULL,t.last_success,m.total,m.ok,m.bad,m.ok>0
 FROM merged AS m LEFT JOIN repository_terminal_stats AS t ON t.repo_key=m.repo_key WHERE m.ordinal=1`
 
 // Projected returns fast=false when the history fallback is required. The

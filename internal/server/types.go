@@ -124,6 +124,7 @@ type RepositoryOverview struct {
 	Overdue             bool       `json:"overdue"`
 	Stuck               bool       `json:"stuck"`
 	ScheduleError       string     `json:"schedule_error"`
+	hasSuccess          bool
 }
 
 type RepositoryHealthFilter struct {
@@ -148,11 +149,12 @@ type RepositoryHealthSummary struct {
 }
 
 type ListRepositoriesResponse struct {
-	Repositories []RepositoryOverview    `json:"repositories"`
-	Summary      RepositoryHealthSummary `json:"summary"`
-	Total        int                     `json:"total"`
-	Page         int                     `json:"page"`
-	Limit        int                     `json:"limit"`
+	Repositories       []RepositoryOverview    `json:"repositories"`
+	Summary            RepositoryHealthSummary `json:"summary"`
+	Total              int                     `json:"total"`
+	RetryEligibleCount int                     `json:"retry_eligible_count"`
+	Page               int                     `json:"page"`
+	Limit              int                     `json:"limit"`
 }
 
 type ListComponentsResponse struct {

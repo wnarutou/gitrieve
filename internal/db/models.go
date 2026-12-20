@@ -41,6 +41,7 @@ type RepositoryRunStats struct {
 	LatestEnd         *time.Time
 	LatestError       string
 	LastSuccess       *time.Time
+	HasSuccess        bool // A completed execution may not have an end time.
 	TotalRuns         int64
 	SuccessRuns       int64
 	FailedRuns        int64

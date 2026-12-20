@@ -280,7 +280,7 @@ const repositoryFullRunStatsQuery = `
 		WHERE repo_key <> ''
 		GROUP BY repo_key
 	)` + repositoryLatestRunColumns + `,
-	       keys.total_runs, keys.success_runs, keys.failed_runs
+	       keys.total_runs, keys.success_runs, keys.failed_runs, keys.success_runs > 0
 	FROM totals AS keys` + repositoryLatestRunJoin
 
 // Seek directly to the next distinct key instead of using DISTINCT or GROUP BY,
@@ -305,7 +305,12 @@ const repositoryRunStatsQuery = `
 		)
 		FROM repo_keys AS previous
 		WHERE previous.repo_key IS NOT NULL
-	)` + repositoryLatestRunColumns + `, 0, 0, 0
+	)` + repositoryLatestRunColumns + `, 0, 0, 0,
+	       EXISTS (
+		       SELECT 1
+		       FROM executions AS completed_run INDEXED BY idx_executions_repo_status_end
+		       WHERE completed_run.repo_key = keys.repo_key AND completed_run.status = 'completed'
+	       )
 	FROM repo_keys AS keys` + repositoryLatestRunJoin + `
 	WHERE keys.repo_key IS NOT NULL`
 
@@ -387,6 +392,7 @@ func queryRepositoryRunStats(ctx context.Context, source interface {
 			&latest.TotalRuns,
 			&latest.SuccessRuns,
 			&latest.FailedRuns,
+			&latest.HasSuccess,
 		); err != nil {
 			return nil, fmt.Errorf("scan repository run stats: %w", err)
 		}
