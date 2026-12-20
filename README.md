@@ -131,10 +131,13 @@ gitrieve release gitrieve
 
 If a download is interrupted, gitrieve can resume from a temporary file using
 HTTP Range when the server provides a strong ETag. Otherwise it retries from
-the beginning. It uses `retryMaxCount` and `retryBaseDelay` (default: three
-retries, starting at five seconds). Only a complete, size-checked file is
-published to storage. Partial files do not carry over to another sync; allow
-enough space in the system temporary directory for active downloads.
+the beginning. For retryable errors, reaching a new furthest byte resets the
+retry count; two consecutive retries without progress stop the download.
+Attachment retry waits use `retryBaseDelay` (default: five seconds), while
+release metadata API calls still use `retryMaxCount`. Only a complete,
+size-checked file is published to storage. Partial files do not carry over to
+another sync; allow enough space in the system temporary directory for active
+downloads.
 
 ### daemon
 

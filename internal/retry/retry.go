@@ -153,30 +153,41 @@ func Do(ctx context.Context, cfg Config, fn func() error) error {
 }
 
 func do(ctx context.Context, cfg Config, randN func(int64) int64, fn func() error) error {
-	if cfg.MaxRetries < 0 {
-		cfg.MaxRetries = 0
-	}
-	var lastErr error
-	for attempt := 0; attempt <= cfg.MaxRetries; attempt++ {
+	return doWithProgress(ctx, cfg, randN, func() (bool, error) {
+		return false, fn()
+	})
+}
+
+// DoWithProgress is like Do, but progress reported by fn resets the retry
+// budget and backoff. MaxRetries limits consecutive retries without progress.
+func DoWithProgress(ctx context.Context, cfg Config, fn func() (progressed bool, err error)) error {
+	return doWithProgress(ctx, cfg, rand.Int63n, fn)
+}
+
+func doWithProgress(ctx context.Context, cfg Config, randN func(int64) int64, fn func() (bool, error)) error {
+	maxRetries := max(cfg.MaxRetries, 0)
+	for retries := 0; ; retries++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		lastErr = fn()
-		if lastErr == nil {
+		progressed, err := fn()
+		if err == nil {
 			return nil
 		}
-		retryable, wait := classify(lastErr)
-		if !retryable || attempt == cfg.MaxRetries {
-			return lastErr
+		if progressed {
+			retries = 0
+		}
+		retryable, wait := classify(err)
+		if !retryable || retries >= maxRetries {
+			return err
 		}
 		if wait <= 0 {
-			wait = jitter(backoff(cfg.BaseDelay, attempt), randN)
+			wait = jitter(backoff(cfg.BaseDelay, retries), randN)
 		}
 		if err := sleep(ctx, wait); err != nil {
 			return err
 		}
 	}
-	return lastErr
 }
 
 func jitter(d time.Duration, randN func(int64) int64) time.Duration {

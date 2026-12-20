@@ -30,24 +30,25 @@ func (c *Client) DownloadAsset(ctx context.Context, owner, repo string, id int64
 }
 
 // DownloadAssetTo downloads into a caller-owned staging file. Progress is
-// retained across retries of this call only. The caller must not publish the
-// file on error, and must rewind it before reading on success.
+// retained across retries of this call only. Two consecutive retries without
+// extending the download stop the transfer. The caller must not publish the
+// file on error and must rewind it before reading on success.
 func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, size int64, dst *os.File) error {
 	if size < 0 {
 		return errors.New("invalid release asset size")
 	}
 	var offset int64
 	var etag string
-	attempt := 0
-	return retry.Do(ctx, config.GetRetryConfigContext(ctx), func() error {
+	started := false
+	transfer := func() error {
 		if etag == "" || offset == size {
 			// Without a strong validator we cannot splice two responses.
 			offset, etag = 0, ""
 		}
-		if attempt > 0 {
+		if started {
 			ui.Printf("Retrying release asset %d from byte %d/%d", id, offset, size)
 		}
-		attempt++
+		started = true
 
 		resp, err := c.openAsset(ctx, owner, repo, id, offset, etag)
 		if err != nil {
@@ -117,6 +118,18 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 			return ctx.Err()
 		}
 		return assetTransferError("read", readErr)
+	}
+
+	cfg := config.GetRetryConfigContext(ctx)
+	cfg.MaxRetries = 2
+	var furthestOffset int64
+	return retry.DoWithProgress(ctx, cfg, func() (bool, error) {
+		err := transfer()
+		// If Range is ignored or unavailable, re-downloading the same
+		// prefix must not reset the retry budget.
+		progressed := offset > furthestOffset
+		furthestOffset = max(furthestOffset, offset)
+		return progressed, err
 	})
 }
 
