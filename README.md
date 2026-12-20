@@ -183,9 +183,14 @@ jobs without an end time, and jobs ending exactly at the cutoff retain their
 logs. Job history and component outcomes remain available. Restart or reload
 configuration after changing the setting; the next cleanup pass uses the new value.
 
-The Repositories page provides server-side health counts, failed/never/overdue/
-stuck filters, attention-first sorting, component detail, and safe bulk retry.
-It distinguishes the latest attempt from the latest fully successful backup.
+The Repositories page provides server-side health counts, filters, attention-first
+sorting, component detail, and safe bulk retry. **Never succeeded** matches
+repositories with no successful execution, including those that have never run.
+**Never synced** matches only repositories with no execution history.
+Use **Retry filtered** in the **Never succeeded** view to queue all eligible
+matches across pages, including first runs. Pending and running jobs are not
+queued again.
+The page distinguishes the latest attempt from the latest fully successful backup.
 Stuck includes executions that remain either pending or running beyond
 `syncStuckThreshold`.
 An unsupported enabled component is recorded as skipped; a real component

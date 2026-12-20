@@ -47,6 +47,7 @@ func repositoryOverviewAt(repo typedef.Repository, runStats db.RepositoryRunStat
 		LastStatus:        runStats.LatestStatus,
 		LatestExecutionID: runStats.LatestExecutionID,
 		LastErrorMessage:  runStats.LatestError,
+		hasSuccess:        runStats.HasSuccess,
 	}
 
 	if hasRuns {
@@ -108,6 +109,7 @@ func mergeRepositoryMember(aggregate *db.RepositoryRunStats, member db.Repositor
 	aggregate.TotalRuns += member.TotalRuns
 	aggregate.SuccessRuns += member.SuccessRuns
 	aggregate.FailedRuns += member.FailedRuns
+	aggregate.HasSuccess = aggregate.HasSuccess || member.HasSuccess
 	if member.LastSuccess != nil && (aggregate.LastSuccess == nil || member.LastSuccess.After(*aggregate.LastSuccess)) {
 		lastSuccess := *member.LastSuccess
 		aggregate.LastSuccess = &lastSuccess
@@ -225,6 +227,10 @@ func filterRepositorySnapshot(in []RepositoryOverview, filter RepositoryHealthFi
 	for _, overview := range in {
 		if filter.Health != "" {
 			switch filter.Health {
+			case "never_succeeded":
+				if overview.hasSuccess {
+					continue
+				}
 			case "pending", "running":
 				// Stuck is a health warning; it does not replace the execution state.
 				if overview.LastStatus != filter.Health {

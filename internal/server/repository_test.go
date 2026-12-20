@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -330,6 +331,65 @@ func TestGetRepositoriesHealthFiltersSortsAndSummarizesSearchMatches(t *testing.
 			require.Equal(t, http.StatusBadRequest, status, query)
 		}
 	})
+}
+
+func TestGetRepositoriesNeverSucceeded(t *testing.T) {
+	testDB, err := db.Initialize(":memory:")
+	require.NoError(t, err)
+	defer testDB.Close()
+	s := server.NewRepoTestServer(&config.Config{Repository: []typedef.Repository{
+		{Name: "match-untouched", URL: "github.com/team/a"},
+		{Name: "match-failed", URL: "github.com/team/b"},
+		{Name: "match-pending", URL: "github.com/team/c"},
+		{Name: "match-recent-failure", URL: "github.com/team/d"},
+		{Name: "match-legacy-success", URL: "github.com/team/e"},
+		{Name: "match-team", URL: "github.com/team", Type: typedef.TypeOrg},
+		{Name: "outside-search", URL: "github.com/other/a"},
+	}}, testDB)
+	defer s.Close()
+	_, err = testDB.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,end_time,status) VALUES
+		('fail-only','b','github.com/team/b','2026-01-02','2026-01-03','failed'),
+		('pending','c','github.com/team/c','2026-01-02',NULL,'pending'),
+		('success','d','github.com/team/d','2026-01-01','2026-01-02','completed'),
+		('fail-again','d','github.com/team/d','2026-01-03','2026-01-04','failed'),
+		('legacy','e','github.com/team/e','2026-01-01',NULL,'completed'),
+		('fail-after-legacy','e','github.com/team/e','2026-01-03','2026-01-04','failed')`)
+	require.NoError(t, err)
+
+	for _, mode := range []string{"on", "history"} {
+		t.Run(mode, func(t *testing.T) {
+			require.NoError(t, testDB.ConfigureRepositoryProjection(context.Background(), mode))
+			get := func(query string) server.ListRepositoriesResponse {
+				t.Helper()
+				resp := httptest.NewRecorder()
+				s.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/repositories?search=match&sort=name&"+query, nil))
+				require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+				var response struct {
+					Data server.ListRepositoriesResponse `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &response))
+				return response.Data
+			}
+			page := get("health=never_succeeded&limit=2")
+			require.Equal(t, 3, page.Total)
+			require.Equal(t, 2, page.RetryEligibleCount)
+			require.Equal(t, 6, page.Summary.Total)
+			require.Len(t, page.Repositories, 2)
+			require.Equal(t, "match-failed", page.Repositories[0].Name)
+			require.Equal(t, "failed", page.Repositories[0].HealthStatus)
+			require.Equal(t, "match-pending", page.Repositories[1].Name)
+
+			page = get("health=never_succeeded&limit=2&page=2")
+			require.Equal(t, 3, page.Total)
+			require.Equal(t, 2, page.RetryEligibleCount)
+			require.Len(t, page.Repositories, 1)
+			require.Equal(t, "match-untouched", page.Repositories[0].Name)
+
+			neverSynced := get("health=never_synced")
+			require.Len(t, neverSynced.Repositories, 1)
+			require.Equal(t, "match-untouched", neverSynced.Repositories[0].Name)
+		})
+	}
 }
 
 func TestGetRepositoriesSynthesizesOrgURL(t *testing.T) {

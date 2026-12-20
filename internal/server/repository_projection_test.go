@@ -75,6 +75,39 @@ func TestRepositoryPageUsesProjectionWhenReady(t *testing.T) {
 	require.Equal(t, "detail", result.Repositories[0].LastErrorMessage)
 }
 
+func TestBulkCandidateNeverSucceededUsesHistoryBeforeLatestFailure(t *testing.T) {
+	d, err := db.Initialize(":memory:")
+	require.NoError(t, err)
+	defer d.Close()
+	a := NewAPI(&config.Config{}, d, nil)
+	defer a.Close()
+	_, err = d.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,status) VALUES
+		('completed','repo','host/org/repo','2026-01-01','completed'),
+		('failed','repo','host/org/repo','2026-01-02','failed'),
+		('failed-member','member','host/org/member','2026-01-03','failed')`)
+	require.NoError(t, err)
+
+	for _, repo := range []typedef.Repository{
+		{Name: "repo", URL: "host/org/repo"},
+		{Name: "org", URL: "host/org", Type: typedef.TypeOrg},
+	} {
+		t.Run(repo.Name, func(t *testing.T) {
+			stats, err := a.repositoryRunStatsForCandidate(context.Background(), repo)
+			require.NoError(t, err)
+			snapshot := buildRepositorySnapshot([]typedef.Repository{repo}, stats, time.Now(), 0, 0)
+			require.Len(t, selectBulkEligible(snapshot, BulkJobSelector{}), 1)
+			require.Empty(t, selectBulkEligible(snapshot, BulkJobSelector{Health: "never_succeeded"}))
+
+			// A different repo with only failures should remain eligible.
+			member := typedef.Repository{Name: "member", URL: "host/org/member"}
+			stats, err = a.repositoryRunStatsForCandidate(context.Background(), member)
+			require.NoError(t, err)
+			snapshot = buildRepositorySnapshot([]typedef.Repository{member}, stats, time.Now(), 0, 0)
+			require.Len(t, selectBulkEligible(snapshot, BulkJobSelector{Health: "never_succeeded"}), 1)
+		})
+	}
+}
+
 func TestRepositoryPageFallsBackIfProjectionIsUnavailable(t *testing.T) {
 	ctx := context.Background()
 	d, err := db.Initialize(":memory:")

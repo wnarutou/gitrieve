@@ -88,7 +88,8 @@ func TestRepositoryHealthAssets(t *testing.T) {
 
 	render := jsFunctionSection(t, script, "async function renderRepositories", "function openStorageForm")
 	require.Contains(t, render, "isActiveRepositoryRoute(routeEpoch)")
-	require.Contains(t, render, "freezeBulkRetryAttempt(repositoryBulkSelector(), total, routeEpoch)")
+	require.Contains(t, render, "data.retry_eligible_count")
+	require.Contains(t, render, "freezeBulkRetryAttempt(repositoryBulkSelector(), retryCount, routeEpoch)")
 
 	detail := jsFunctionSection(t, script, "async function openExecutionDetails", "function appendLogLine")
 	require.Contains(t, detail, "isActiveRepositoryRoute(routeEpoch)")

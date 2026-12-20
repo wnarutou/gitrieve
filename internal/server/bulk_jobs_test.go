@@ -190,6 +190,53 @@ func TestBulkExpectedCountConflictHasNoSideEffectsAndOnlyRetryableRepositoriesQu
 	}, queued)
 }
 
+func TestBulkNeverSucceededQueuesIdleMatches(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := &config.Config{
+		ConcurrencyNum:     1,
+		SyncStuckThreshold: time.Hour,
+		Repository: []typedef.Repository{
+			{Name: "match-untouched", URL: "github.com/bulk/untouched"},
+			{Name: "match-failed", URL: "github.com/bulk/failed"},
+			{Name: "match-cancelled", URL: "github.com/bulk/cancelled"},
+			{Name: "match-pending", URL: "github.com/bulk/pending"},
+			{Name: "match-running", URL: "github.com/bulk/running"},
+			{Name: "match-stuck", URL: "github.com/bulk/stuck"},
+			{Name: "match-succeeded-before", URL: "github.com/bulk/succeeded"},
+			{Name: "outside-search", URL: "github.com/bulk/outside"},
+		},
+	}
+	testDB, _, handler := newBulkServer(t, cfg, newBulkBlockingRunner(3))
+	insertBulkExecution(t, testDB, "fixture-failed", "github.com/bulk/failed", "failed", now.Add(-10*time.Minute))
+	insertBulkExecution(t, testDB, "fixture-cancelled", "github.com/bulk/cancelled", "cancelled", now.Add(-10*time.Minute))
+	insertBulkExecution(t, testDB, "fixture-pending", "github.com/bulk/pending", "pending", now.Add(-10*time.Minute))
+	insertBulkExecution(t, testDB, "fixture-running", "github.com/bulk/running", "running", now.Add(-10*time.Minute))
+	insertBulkExecution(t, testDB, "fixture-stuck", "github.com/bulk/stuck", "pending", now.Add(-2*time.Hour))
+	insertBulkExecution(t, testDB, "fixture-completed", "github.com/bulk/succeeded", "completed", now.Add(-2*time.Hour))
+	insertBulkExecution(t, testDB, "fixture-failed-after-success", "github.com/bulk/succeeded", "failed", now.Add(-10*time.Minute))
+
+	resp, conflict := postBulk(t, handler, `{"selector":{"search":"match","health":"never_succeeded"},"expected_count":6}`)
+	require.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
+	require.Equal(t, 3, conflict.Data.ActualCount)
+	require.Equal(t, 7, executionCount(t, testDB))
+
+	resp, result := postBulk(t, handler, `{"selector":{"search":"match","health":"never_succeeded"},"expected_count":3}`)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.Equal(t, 3, result.Data.Requested)
+	require.Equal(t, 3, result.Data.Queued)
+	rows, err := testDB.Query(`SELECT repo_key FROM executions WHERE id NOT LIKE 'fixture-%' ORDER BY repo_key`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var queued []string
+	for rows.Next() {
+		var key string
+		require.NoError(t, rows.Scan(&key))
+		queued = append(queued, key)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []string{"github.com/bulk/cancelled", "github.com/bulk/failed", "github.com/bulk/untouched"}, queued)
+}
+
 func TestBulkRejectsMalformedRequestsBeforeCreatingExecutions(t *testing.T) {
 	cfg := &config.Config{Repository: []typedef.Repository{{Name: "failed", URL: "github.com/bulk/failed"}}}
 	runner := newBulkBlockingRunner(1)
