@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/google/go-github/v56/github"
 	"github.com/wnarutou/gitrieve/internal/config"
@@ -181,6 +183,37 @@ func assetRedirect(status int) bool {
 	}
 }
 
+var errAssetAPIRedirectLimit = errors.New("too many release asset API redirects")
+
+// Repository moves and renames can redirect to a named or numeric repository
+// endpoint for the same asset. Only those routes may reuse the API transport,
+// which adds the bearer token on every round trip.
+func isAssetAPIURL(base, target *url.URL, id int64) bool {
+	if !strings.EqualFold(base.Scheme, target.Scheme) ||
+		!strings.EqualFold(base.Host, target.Host) ||
+		target.User != nil || target.RawQuery != "" {
+		return false
+	}
+	route, ok := strings.CutPrefix(target.EscapedPath(), base.EscapedPath())
+	if !ok {
+		return false
+	}
+	repo, ok := strings.CutSuffix(route, "/releases/assets/"+strconv.FormatInt(id, 10))
+	if !ok {
+		return false
+	}
+	parts := strings.Split(repo, "/")
+	switch {
+	case len(parts) == 2 && parts[0] == "repositories":
+		_, err := strconv.ParseUint(parts[1], 10, 64)
+		return err == nil
+	case len(parts) == 3 && parts[0] == "repos":
+		return parts[1] != "" && parts[2] != ""
+	default:
+		return false
+	}
+}
+
 func (c *Client) openAsset(ctx context.Context, owner, repo string, id, offset int64, etag string) (*http.Response, error) {
 	var resp *http.Response
 	var redirect *url.URL
@@ -192,9 +225,20 @@ func (c *Client) openAsset(ctx context.Context, owner, repo string, id, offset i
 		}
 		assetRequestHeaders(req, "application/octet-stream", offset, etag)
 		hc := client.Client()
-		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if !isAssetAPIURL(client.BaseURL, next.URL, id) {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 { // Match the standard HTTP client's redirect limit.
+				return errAssetAPIRedirectLimit
+			}
+			return nil
+		}
 		response, err := hc.Do(req.WithContext(ctx))
 		if err != nil {
+			if errors.Is(err, errAssetAPIRedirectLimit) {
+				return githubapi.Observation{}, errAssetAPIRedirectLimit
+			}
 			return githubapi.ObserveError(err), err
 		}
 		if assetRedirect(response.StatusCode) {
