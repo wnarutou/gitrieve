@@ -148,7 +148,8 @@ func (f *resumableFetch) fetch(ctx context.Context, repo *git.Repository, remote
 		size := min(limit, len(missing))
 		ui.Printf("Git resumable fetch: fetching commit/tree data for %d tip(s)", size)
 		args := append(slices.Clone(seed), missing[:size]...)
-		if _, err := f.run(ctx, dir, args...); err != nil {
+		attempt := nativeGitAttempt{phase: "resumable-seed", batch: size}
+		if _, err := f.run(attempt.bind(ctx), dir, args...); err != nil {
 			if retryableGitEOF(err) && size > 1 {
 				limit = size / 2
 				continue
@@ -157,7 +158,7 @@ func (f *resumableFetch) fetch(ctx context.Context, repo *git.Repository, remote
 		}
 		missing = missing[size:]
 	}
-	if err := hydrateGitObjects(ctx, dir, remoteURL, "resumable fetch", f.run); err != nil {
+	if err := hydrateGitObjects(ctx, dir, remoteURL, "resumable fetch", "resumable-objects", f.run); err != nil {
 		return err
 	}
 	if err := finishBootstrapPartialClone(dir, remoteURL); err != nil {

@@ -68,6 +68,37 @@ func commentResponse(req *http.Request, status int, body, requestID string) *htt
 	}
 }
 
+func TestSyncCommentsLogs503RetryAfterAndExhaustion(t *testing.T) {
+	var attempts []time.Time
+	ctx, _, sink := setupCommentSync(t, func(req *http.Request) *http.Response {
+		switch req.URL.Path {
+		case "/repos/test/repo/issues":
+			return commentResponse(req, 200, `[{"number":317,"title":"example"}]`, "list")
+		case "/repos/test/repo/issues/317/comments":
+			attempts = append(attempts, time.Now())
+			resp := commentResponse(req, 503, `{"message":"temporarily unavailable"}`, fmt.Sprintf("request-%d", len(attempts)))
+			resp.Header.Set("Retry-After", "1")
+			return resp
+		default:
+			t.Fatalf("unexpected request: %s", req.URL.Path)
+			return nil
+		}
+	})
+	ctx = config.WithExecutionSnapshot(ctx, config.NewExecutionSnapshot(&config.Config{
+		RetryMaxCount: 1, RetryBaseDelay: time.Millisecond,
+	}))
+	err := Sync(ctx, typedef.Repository{URL: "github.com/test/repo", UseCache: true}, nil)
+	var apiErr *gh.ErrorResponse
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, 503, apiErr.Response.StatusCode)
+	require.Len(t, attempts, 2)
+	require.GreaterOrEqual(t, attempts[1].Sub(attempts[0]), time.Second)
+	log := strings.Join(sink.messages, "\n")
+	require.Contains(t, log, "issue #317 page 1: attempt=1 status=503 action=retry wait=1s")
+	require.Contains(t, log, "issue #317 page 1: attempt=2 status=503 action=exhausted")
+	require.Contains(t, log, "GitHub Request ID: request-2")
+}
+
 func TestSyncCommentNotFoundRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

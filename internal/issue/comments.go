@@ -22,20 +22,34 @@ func listIssueComments(ctx context.Context, baseClient *gh.Client, accounts []gi
 	notFoundRetries := 0
 	var comments []*gh.IssueComment
 	var resp *gh.Response
-	err := retry.Do(ctx, config.GetRetryConfigContext(ctx), func() error {
+	page := 1
+	if opt != nil && opt.Page > 0 {
+		page = opt.Page
+	}
+	operation := fmt.Sprintf("Comments request for %s/%s issue #%d page %d", owner, repo, number, page)
+	cfg := config.GetRetryConfigContext(ctx)
+	cfg.OnFailure = func(event retry.Event) {
+		status := 0
+		if resp != nil && resp.Response != nil {
+			status = resp.StatusCode
+		}
+		if event.Exhausted {
+			ui.Printf("%s: attempt=%d status=%d action=exhausted", operation, event.Attempt, status)
+		} else {
+			ui.Printf("%s: attempt=%d status=%d action=retry wait=%s", operation, event.Attempt, status, event.Wait)
+		}
+	}
+	err := retry.Do(ctx, cfg, func() error {
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			resp = nil
 			apiErr := githubapi.Do(ctx, "core", accounts, func(token string) (githubapi.Observation, error) {
 				client := githubapi.NewREST(baseClient, token)
 				var requestErr error
 				comments, resp, requestErr = client.Issues.ListComments(ctx, owner, repo, number, opt)
-				page := 1
-				if opt != nil && opt.Page > 0 {
-					page = opt.Page
-				}
-				logIssueRequest(fmt.Sprintf("Comments request for %s/%s issue #%d page %d", owner, repo, number, page), accounts, token, resp, requestErr)
+				logIssueRequest(operation, accounts, token, resp, requestErr)
 				return githubapi.ObserveREST(resp, requestErr), requestErr
 			})
 			if apiErr == nil {

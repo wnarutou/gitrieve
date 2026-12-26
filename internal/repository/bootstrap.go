@@ -73,7 +73,9 @@ func nativeBootstrapHistoryRunner(accounts *gitAccounts, run func(context.Contex
 		interrupted := false
 		err := accounts.do(ctx, func(auth transport.AuthMethod) error {
 			return retryGitEOF(ctx, "initial clone batch", func() error {
-				_, err := run(ctx, dir, auth, args(depth)...)
+				attempt := nativeGitAttemptFor(ctx)
+				attempt.depth = depth
+				_, err := run(attempt.bind(ctx), dir, auth, args(depth)...)
 				if retryableGitEOF(err) {
 					depth = max(1, depth/2)
 					interrupted = true
@@ -119,7 +121,8 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 	seedMarker := filepath.Join(stage, ".git", bootstrapSeed)
 	seedDepth, err := os.ReadFile(seedMarker)
 	if os.IsNotExist(err) {
-		advertised, err := run(ctx, stage, "ls-remote", "--symref", "--", remoteURL, "HEAD")
+		attempt := nativeGitAttempt{phase: "initial-discovery"}
+		advertised, err := run(attempt.bind(ctx), stage, "ls-remote", "--symref", "--", remoteURL, "HEAD")
 		if err != nil {
 			return fmt.Errorf("discover default branch for batched clone: %w", err)
 		}
@@ -138,7 +141,8 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 		if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, branch)); err != nil {
 			return err
 		}
-		depth, _, err = fetchHistory(ctx, stage, depth, func(depth int) []string {
+		attempt = nativeGitAttempt{phase: "initial-seed"}
+		depth, _, err = fetchHistory(attempt.bind(ctx), stage, depth, func(depth int) []string {
 			ui.Printf("Git initial clone: fetching commit/tree seed (depth %d)", depth)
 			return []string{"fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--depth=" + strconv.Itoa(depth), "--", remoteURL,
 				"+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"}
@@ -172,13 +176,16 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 		return err
 	}
 	refsPath := filepath.Join(stage, ".git", bootstrapRefs)
+	targets := 0
 	if len(previous) != 0 {
-		if err := writeBootstrapRefs(ctx, run, stage, refsPath, remoteURL); err != nil {
+		targets, err = writeBootstrapRefs(ctx, run, stage, refsPath, remoteURL)
+		if err != nil {
 			return err
 		}
 	}
 	for successes := 0; len(previous) != 0; {
-		usedDepth, interrupted, err := fetchHistory(ctx, stage, depth, func(depth int) []string {
+		attempt := nativeGitAttempt{phase: "initial-deepen", shallowBoundaries: len(previous), targets: targets}
+		usedDepth, interrupted, err := fetchHistory(attempt.bind(ctx), stage, depth, func(depth int) []string {
 			ui.Printf("Git initial clone: fetching next %d commits per history", depth)
 			return []string{"-c", "include.path=" + refsPath,
 				"fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--deepen=" + strconv.Itoa(depth), "--", bootstrapRemote}
@@ -264,26 +271,27 @@ func batchedClone(ctx context.Context, target, remoteURL string, batch int, run 
 
 // A transient config file carries the exact wants rather than argv, so
 // repositories with many refs do not hit the OS command-line length limit.
-func writeBootstrapRefs(ctx context.Context, run bootstrapRunner, stage, path, remoteURL string) error {
+func writeBootstrapRefs(ctx context.Context, run bootstrapRunner, stage, path, remoteURL string) (int, error) {
 	tips, err := run(ctx, stage, "for-each-ref", "--format=%(objectname)", originRefPrefix, "refs/tags")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	want := strings.Fields(tips)
 	if len(want) == 0 {
-		return errors.New("batched clone has no saved source refs")
+		return 0, errors.New("batched clone has no saved source refs")
 	}
 	slices.Sort(want)
+	want = slices.Compact(want)
 	cfg := configformat.New()
 	cfg.AddOption("remote", bootstrapRemote, "url", remoteURL)
-	for _, tip := range slices.Compact(want) {
+	for _, tip := range want {
 		cfg.AddOption("remote", bootstrapRemote, "fetch", tip)
 	}
 	var data bytes.Buffer
 	if err := configformat.NewEncoder(&data).Encode(cfg); err != nil {
-		return err
+		return 0, err
 	}
-	return os.WriteFile(path, data.Bytes(), 0600)
+	return len(want), os.WriteFile(path, data.Bytes(), 0600)
 }
 
 func updateBootstrapHead(repo *git.Repository, branch plumbing.ReferenceName, tip plumbing.Hash) error {
@@ -314,6 +322,8 @@ func shallowBoundaries(path string) ([]string, error) {
 }
 
 func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod, args ...string) (string, error) {
+	command := bootstrapCommand(args)
+	network := command == "fetch" || command == "ls-remote"
 	opts := []string{"-c", "credential.helper=", "-c", "gc.auto=0", "-c", "http.lowSpeedLimit=1",
 		"-c", "http.lowSpeedTime=" + strconv.Itoa(int(gitNetworkIdleTimeout/time.Second))}
 	// Do not inherit env-based Git settings such as object directories,
@@ -340,7 +350,11 @@ func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod,
 	}
 	var stderr bootstrapErrorTail
 	cmd.Stderr = &stderr
+	started := time.Now()
 	out, err := cmd.Output()
+	if err != nil && network {
+		logNativeGitFailure(ctx, command, time.Since(started), cmd.ProcessState.ExitCode(), string(stderr))
+	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -361,11 +375,11 @@ func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod,
 	case strings.Contains(msg, "request for unadvertised object"), strings.Contains(msg, "not our ref"):
 		return "", errors.New("remote no longer serves a pinned Git object")
 	default:
-		if auth != nil {
-			// Do not echo arbitrary subprocess/remote output when using a token.
-			return "", fmt.Errorf("native git %s failed: %w", bootstrapCommand(args), err)
+		if network || auth != nil {
+			// Even anonymous requests can expose repository or proxy URLs.
+			return "", fmt.Errorf("native git %s failed: %w", command, err)
 		}
-		return "", fmt.Errorf("native git %s failed: %w: %s", bootstrapCommand(args), err, strings.TrimSpace(string(stderr)))
+		return "", fmt.Errorf("native git %s failed: %w: %s", command, err, strings.TrimSpace(string(stderr)))
 	}
 }
 

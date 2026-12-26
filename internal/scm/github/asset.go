@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v56/github"
 	"github.com/wnarutou/gitrieve/internal/config"
@@ -19,7 +20,7 @@ import (
 )
 
 func (c *Client) DownloadAsset(ctx context.Context, owner, repo string, id int64) (io.ReadCloser, error) {
-	var resp *http.Response
+	var resp *assetResponse
 	err := retry.Do(ctx, config.GetRetryConfigContext(ctx), func() error {
 		var err error
 		resp, err = c.openAsset(ctx, owner, repo, id, 0, "")
@@ -41,6 +42,7 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 	}
 	var offset int64
 	var etag string
+	var furthestOffset int64
 	started := false
 	transfer := func() error {
 		if etag == "" || offset == size {
@@ -52,6 +54,7 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 		}
 		started = true
 
+		requestedOffset := offset
 		resp, err := c.openAsset(ctx, owner, repo, id, offset, etag)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -60,6 +63,20 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 			return err
 		}
 		defer resp.Body.Close()
+		bodyStarted := time.Now()
+		bodyPhase := "api-body"
+		if resp.cdn {
+			bodyPhase = "cdn-body"
+		}
+		var written, bodyOffset int64
+		category := "invalid-response"
+		defer func() {
+			// A full fallback can re-download bytes below the high-water mark.
+			newBytes := max(0, bodyOffset+written-furthestOffset)
+			ui.Printf("Release asset %d: phase=%s range_start=%d status=%d bytes_written=%d new_bytes=%d elapsed=%s category=%s",
+				id, bodyPhase, requestedOffset, resp.StatusCode, written, newBytes,
+				time.Since(bodyStarted).Round(time.Millisecond), category)
+		}()
 		if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 			return errors.New("unexpected content encoding for release asset")
 		}
@@ -68,8 +85,9 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 		case http.StatusOK:
 			// Range was ignored or If-Range did not match. Replace the whole
 			// staging file instead of appending the new representation.
-			offset, etag = 0, strongAssetETag(resp)
+			offset, etag = 0, strongAssetETag(resp.Response)
 			if err := dst.Truncate(0); err != nil {
+				category = "local-io"
 				return fmt.Errorf("truncate release asset staging file: %w", err)
 			}
 		case http.StatusPartialContent:
@@ -77,10 +95,11 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 			if offset == 0 || resp.Header.Get("Content-Range") != want {
 				return errors.New("invalid Content-Range for release asset")
 			}
-			if strongAssetETag(resp) != etag {
+			if strongAssetETag(resp.Response) != etag {
 				return errors.New("release asset ETag changed during resume")
 			}
 		case http.StatusRequestedRangeNotSatisfiable:
+			category = "range-rejected"
 			offset, etag = 0, ""
 			return assetTransferError("resume", errors.New("server rejected release asset range (HTTP 416)"))
 		default:
@@ -92,11 +111,15 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 			return fmt.Errorf("release asset Content-Length is %d, expected %d", resp.ContentLength, remaining)
 		}
 		if _, err := dst.Seek(offset, io.SeekStart); err != nil {
+			category = "local-io"
 			return fmt.Errorf("seek release asset staging file: %w", err)
 		}
+		bodyOffset = offset
 		writer := &assetFileWriter{file: dst}
 		n, readErr := io.Copy(writer, io.LimitReader(resp.Body, remaining))
+		written = n
 		if writer.err != nil {
+			category = "local-io"
 			return fmt.Errorf("write release asset staging file: %w", writer.err)
 		}
 		if n < remaining {
@@ -111,20 +134,26 @@ func (c *Client) DownloadAssetTo(ctx context.Context, owner, repo string, id, si
 			case err == nil:
 				return errors.New("release asset body exceeds expected size")
 			case err == io.EOF:
-				return ctx.Err()
+				err := ctx.Err()
+				category = assetFailureCategory(err)
+				return err
 			default:
 				readErr = err
 			}
 		}
 		if ctx.Err() != nil {
+			category = assetFailureCategory(ctx.Err())
 			return ctx.Err()
 		}
-		return assetTransferError("read", readErr)
+		category = assetFailureCategory(readErr)
+		if errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return assetTransferError("read", io.ErrUnexpectedEOF)
+		}
+		return assetTransferError("read", errors.New("release asset body read failed ("+category+")"))
 	}
 
 	cfg := config.GetRetryConfigContext(ctx)
 	cfg.MaxRetries = 2
-	var furthestOffset int64
 	return retry.DoWithProgress(ctx, cfg, func() (bool, error) {
 		err := transfer()
 		// If Range is ignored or unavailable, re-downloading the same
@@ -183,7 +212,16 @@ func assetRedirect(status int) bool {
 	}
 }
 
-var errAssetAPIRedirectLimit = errors.New("too many release asset API redirects")
+var (
+	errAssetAPIRedirectLimit = errors.New("too many release asset API redirects")
+	errAssetCDNRedirectLimit = errors.New("too many release asset CDN redirects")
+	errInvalidAssetRedirect  = errors.New("invalid release asset redirect")
+)
+
+type assetResponse struct {
+	*http.Response
+	cdn bool
+}
 
 // Repository moves and renames can redirect to a named or numeric repository
 // endpoint for the same asset. Only those routes may reuse the API transport,
@@ -214,10 +252,13 @@ func isAssetAPIURL(base, target *url.URL, id int64) bool {
 	}
 }
 
-func (c *Client) openAsset(ctx context.Context, owner, repo string, id, offset int64, etag string) (*http.Response, error) {
+func (c *Client) openAsset(ctx context.Context, owner, repo string, id, offset int64, etag string) (*assetResponse, error) {
 	var resp *http.Response
 	var redirect *url.URL
+	var apiStatus int
+	apiStarted := time.Now() // Includes waiting for an API/credential permit.
 	err := githubapi.Do(ctx, "core", c.accounts, func(token string) (githubapi.Observation, error) {
+		apiStatus = 0
 		client := githubapi.NewREST(c.c, token)
 		req, err := client.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/releases/assets/%d", owner, repo, id), nil)
 		if err != nil {
@@ -241,11 +282,12 @@ func (c *Client) openAsset(ctx context.Context, owner, repo string, id, offset i
 			}
 			return githubapi.ObserveError(err), err
 		}
+		apiStatus = response.StatusCode
 		if assetRedirect(response.StatusCode) {
 			defer response.Body.Close()
 			redirect, err = response.Location()
 			if err != nil {
-				return githubapi.Observation{}, errors.New("invalid release asset redirect")
+				return githubapi.Observation{}, errInvalidAssetRedirect
 			}
 			return githubapi.Observation{}, nil
 		}
@@ -258,26 +300,51 @@ func (c *Client) openAsset(ctx context.Context, owner, repo string, id, offset i
 		resp = response
 		return githubapi.Observation{}, nil
 	})
-	if err != nil || redirect == nil {
-		return resp, err
+	apiCategory := assetFailureCategory(err)
+	switch {
+	case err == nil && redirect != nil:
+		apiCategory = "redirect"
+	case err != nil && apiStatus >= 400:
+		apiCategory = "http-error"
+	}
+	logAssetRequest(id, "api-request", offset, apiStatus, apiStarted, apiCategory)
+	if err != nil {
+		return nil, err
+	}
+	if redirect == nil {
+		return &assetResponse{Response: resp}, nil
 	}
 
 	// Authorization is complete. A fresh request sends no GitHub credentials
 	// and does not occupy an account/global API permit during CDN transfer.
+	cdnStarted := time.Now()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, redirect.String(), nil)
 	if err != nil {
+		logAssetRequest(id, "cdn-request", offset, 0, cdnStarted, "invalid-url")
 		return nil, errors.New("invalid release asset download URL")
 	}
 	assetRequestHeaders(request, "*/*", offset, etag)
-	resp, err = http.DefaultClient.Do(request)
+	hc := *http.DefaultClient
+	if hc.CheckRedirect == nil {
+		hc.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
+			if len(via) >= 10 { // Same limit as the standard client's default policy.
+				return errAssetCDNRedirectLimit
+			}
+			return nil
+		}
+	}
+	resp, err = hc.Do(request)
 	if err != nil {
+		logAssetRequest(id, "cdn-request", offset, 0, cdnStarted, assetFailureCategory(err))
 		// Do not return or wrap the raw error: it can contain a signed URL
 		// (including a nested redirect URL).
 		return nil, assetTransferError("request", errors.New("CDN connection or redirect failed"))
 	}
 	if (resp.StatusCode >= 200 && resp.StatusCode < 300) || assetRangeResponse(resp.StatusCode, offset) {
-		return resp, nil
+		logAssetRequest(id, "cdn-request", offset, resp.StatusCode, cdnStarted, "ok")
+		return &assetResponse{Response: resp, cdn: true}, nil
 	}
+	logAssetRequest(id, "cdn-request", offset, resp.StatusCode, cdnStarted, "http-error")
 	resp.Body.Close()
 	// Retain the status and Retry-After for the retry policy, but discard the
 	// signed URL and any response body before formatting an error.

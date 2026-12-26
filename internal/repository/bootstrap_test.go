@@ -108,14 +108,23 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 	checkpoint := []byte(nil)
 	fetchHistory := nativeBootstrapHistoryRunner(&gitAccounts{tokens: []string{""}},
 		func(ctx context.Context, dir string, auth transport.AuthMethod, args ...string) (string, error) {
+			attempt := nativeGitAttemptFor(ctx)
 			for _, arg := range args {
 				if strings.HasPrefix(arg, "--depth=") {
+					require.Equal(t, "initial-seed", attempt.phase)
+					require.Equal(t, arg, "--depth="+strconv.Itoa(attempt.depth))
 					depths = append(depths, arg)
 					if len(depths) == 1 {
 						return "", io.ErrUnexpectedEOF
 					}
 				}
 				if strings.HasPrefix(arg, "--deepen=") {
+					boundaries, err := shallowBoundaries(filepath.Join(stage, ".git", "shallow"))
+					require.NoError(t, err)
+					require.Equal(t, "initial-deepen", attempt.phase)
+					require.Equal(t, arg, "--deepen="+strconv.Itoa(attempt.depth))
+					require.Equal(t, len(boundaries), attempt.shallowBoundaries)
+					require.Equal(t, 3, attempt.targets) // Two branches and one annotated tag.
 					deepenings = append(deepenings, arg)
 					if fail {
 						switch len(deepenings) {

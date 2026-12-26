@@ -90,7 +90,16 @@ func testResumableFetchRestart(t *testing.T, rewrite bool) {
 		if bootstrapCommand(args) == "fetch" && slices.Contains(args, bootstrapNoHaves) {
 			separator := slices.Index(args, "--")
 			require.GreaterOrEqual(t, separator, 0)
-			batches = append(batches, slices.Clone(args[separator+2:]))
+			objects := args[separator+2:]
+			attempt := nativeGitAttemptFor(ctx)
+			require.Equal(t, "resumable-objects", attempt.phase)
+			require.Equal(t, len(objects), attempt.batch)
+			if len(objects) == 1 {
+				require.Equal(t, objects[0][:12], attempt.oidPrefix)
+			} else {
+				require.Empty(t, attempt.oidPrefix)
+			}
+			batches = append(batches, slices.Clone(objects))
 			if interrupted && len(batches) > 1 {
 				return "", io.ErrUnexpectedEOF
 			}

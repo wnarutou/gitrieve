@@ -80,6 +80,31 @@ func TestClassifyErrorResponse5xx(t *testing.T) {
 	require.False(t, retryable)
 }
 
+func TestClassifyServiceUnavailableRetryAfter(t *testing.T) {
+	for _, tt := range []struct {
+		name, header string
+		min, max     time.Duration
+	}{
+		{"seconds", "37", 37 * time.Second, 37 * time.Second},
+		{"http date", time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat), 110 * time.Second, 2 * time.Minute},
+		{"zero", "0", time.Nanosecond, time.Nanosecond},
+		{"elapsed date", "Wed, 21 Oct 2015 07:28:00 GMT", time.Nanosecond, time.Nanosecond},
+		{"missing", "", 0, 0},
+		{"malformed", "bad-header", 0, 0},
+		{"negative", "-1", 0, 0},
+		{"overflows duration", "18446744073709551615", 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			response := &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}}
+			response.Header.Set("Retry-After", tt.header)
+			retryable, wait := classify(&github.ErrorResponse{Response: response})
+			require.True(t, retryable)
+			require.GreaterOrEqual(t, wait, tt.min)
+			require.LessOrEqual(t, wait, tt.max)
+		})
+	}
+}
+
 func TestClassifyErrorResponseNil(t *testing.T) {
 	// An ErrorResponse without an attached HTTP response must not panic and
 	// must not be retried.

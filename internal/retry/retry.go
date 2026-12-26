@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"math/rand"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,6 +21,15 @@ import (
 type Config struct {
 	MaxRetries int           // retries after the first attempt; 0 = no retry
 	BaseDelay  time.Duration // base for exponential backoff (doubles per retry)
+	// OnFailure observes retryable failures after the wait or exhaustion has
+	// been decided. It receives no raw errors or response headers.
+	OnFailure func(Event)
+}
+
+type Event struct {
+	Attempt   int // 1-based invocation of the operation, including the first
+	Wait      time.Duration
+	Exhausted bool
 }
 
 // maxBackoff caps the exponential-backoff fallback wait.
@@ -58,9 +69,15 @@ func classify(err error) (retryable bool, wait time.Duration) {
 			return false, 0
 		}
 		switch respErr.Response.StatusCode {
-		case 429:
-			return true, retryAfterHeader(respErr.Response.Header.Get("Retry-After"))
-		case 500, 502, 503, 504:
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			wait, valid := retryAfterHeader(respErr.Response.Header.Get("Retry-After"))
+			if valid && respErr.Response.StatusCode == http.StatusServiceUnavailable {
+				// For 503, an explicit zero or elapsed date means retry
+				// without backoff, unlike an absent or invalid header.
+				return true, max(wait, time.Nanosecond)
+			}
+			return true, wait
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
 			return true, 0
 		default:
 			return false, 0
@@ -100,17 +117,16 @@ func classify(err error) (retryable bool, wait time.Duration) {
 	}
 }
 
-// retryAfterHeader parses a Retry-After header value (seconds) into a duration.
-// An empty or unparseable value yields 0, meaning "use backoff".
-func retryAfterHeader(v string) time.Duration {
-	if v == "" {
-		return 0
+// Retry-After accepts either nonnegative delay-seconds or an HTTP date.
+func retryAfterHeader(v string) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if secs, err := strconv.ParseUint(v, 10, 64); err == nil && secs <= uint64(math.MaxInt64/int64(time.Second)) {
+		return time.Duration(secs) * time.Second, true
 	}
-	secs, err := strconv.Atoi(v)
-	if err != nil {
-		return 0
+	if date, err := http.ParseTime(v); err == nil {
+		return max(time.Until(date), 0), true
 	}
-	return time.Duration(secs) * time.Second
+	return 0, false
 }
 
 // parseRetryAfterSeconds extracts retryAfterSeconds from a GraphQL error body
@@ -166,7 +182,7 @@ func DoWithProgress(ctx context.Context, cfg Config, fn func() (progressed bool,
 
 func doWithProgress(ctx context.Context, cfg Config, randN func(int64) int64, fn func() (bool, error)) error {
 	maxRetries := max(cfg.MaxRetries, 0)
-	for retries := 0; ; retries++ {
+	for attempt, retries := 1, 0; ; attempt, retries = attempt+1, retries+1 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -178,11 +194,20 @@ func doWithProgress(ctx context.Context, cfg Config, randN func(int64) int64, fn
 			retries = 0
 		}
 		retryable, wait := classify(err)
-		if !retryable || retries >= maxRetries {
+		if !retryable {
+			return err
+		}
+		if retries >= maxRetries {
+			if cfg.OnFailure != nil && ctx.Err() == nil {
+				cfg.OnFailure(Event{Attempt: attempt, Exhausted: true})
+			}
 			return err
 		}
 		if wait <= 0 {
 			wait = jitter(backoff(cfg.BaseDelay, retries), randN)
+		}
+		if cfg.OnFailure != nil && ctx.Err() == nil {
+			cfg.OnFailure(Event{Attempt: attempt, Wait: wait})
 		}
 		if err := sleep(ctx, wait); err != nil {
 			return err

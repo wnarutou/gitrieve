@@ -61,10 +61,10 @@ func missingBootstrapObjects(ctx context.Context, stage string, run bootstrapRun
 }
 
 func hydrateBootstrapObjects(ctx context.Context, stage, remoteURL string, run bootstrapRunner) error {
-	return hydrateGitObjects(ctx, stage, remoteURL, "initial clone", run)
+	return hydrateGitObjects(ctx, stage, remoteURL, "initial clone", "initial-objects", run)
 }
 
-func hydrateGitObjects(ctx context.Context, stage, remoteURL, phase string, run bootstrapRunner) error {
+func hydrateGitObjects(ctx context.Context, stage, remoteURL, phase, diagnosticPhase string, run bootstrapRunner) error {
 	missing, err := missingBootstrapObjects(ctx, stage, run)
 	if err != nil || len(missing) == 0 {
 		return err
@@ -72,8 +72,13 @@ func hydrateGitObjects(ctx context.Context, stage, remoteURL, phase string, run 
 	ui.Printf("Git %s: %d missing objects; fetching in adaptive batches (starting at %d, max %d)", phase, len(missing), bootstrapInitialObjectBatch, bootstrapMaxObjectBatch)
 	for completed, limit, successes := 0, bootstrapInitialObjectBatch, 0; completed < len(missing); {
 		size := min(limit, len(missing)-completed)
+		attempt := nativeGitAttempt{phase: diagnosticPhase, batch: size}
+		if size == 1 {
+			// missingBootstrapObjects has already validated each object ID.
+			attempt.oidPrefix = missing[completed][:12]
+		}
 		args := append([]string{"-c", "protocol.version=2", "fetch", bootstrapNoHaves, "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--", remoteURL}, missing[completed:completed+size]...)
-		if _, err := run(ctx, stage, args...); err != nil {
+		if _, err := run(attempt.bind(ctx), stage, args...); err != nil {
 			if retryableGitEOF(err) && size > 1 {
 				limit = size / 2
 				successes = 0
