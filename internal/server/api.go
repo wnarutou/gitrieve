@@ -705,7 +705,13 @@ func (a *API) GetJobs(c *gin.Context) {
 	var total int64
 	ctx := c.Request.Context()
 	err := a.db.ReadSnapshot(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM executions"+where, args...).Scan(&total); err != nil {
+		var err error
+		if repository == "" {
+			total, err = db.CountJobsByStatus(ctx, tx, status)
+		} else {
+			err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM executions"+where, args...).Scan(&total)
+		}
+		if err != nil {
 			return fmt.Errorf("count jobs: %w", err)
 		}
 		if int64(offset) >= total {
@@ -855,11 +861,13 @@ func (a *API) GetRepositories(c *gin.Context) {
 
 func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter, page, limit int, now time.Time) (ListRepositoriesResponse, error) {
 	catalog := a.repositoryCatalogSnapshot()
+	needle := strings.ToLower(filter.Search)
+	scope := catalog.runScope(needle)
 	result := ListRepositoriesResponse{Page: page, Limit: limit}
 	err := a.db.ReadRepositoryRuns(ctx, func(reader *db.RepositoryRunReader) error {
 		selectPage := func(stats map[string]db.RepositoryRunStats, projected bool) {
 			attention := projected && filter.Sort == "attention"
-			matched := catalog.match(stats, filter.Search, now, attention)
+			matched := catalog.match(stats, needle, now, attention)
 			result.Summary = summarizeRepositorySnapshot(matched)
 			filtered := filterRepositorySnapshot(matched, filter)
 			result.Total = len(filtered)
@@ -877,7 +885,7 @@ func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter,
 				result.Repositories = filtered[start:min(start+limit, len(filtered))]
 			}
 		}
-		stats, projected, projectionErr := reader.Projected(ctx)
+		stats, projected, projectionErr := reader.Projected(ctx, &scope)
 		if projected && projectionErr == nil {
 			selectPage(stats, true)
 			projectionErr = hydrateProjectedRepositoryPage(ctx, reader, result.Repositories)
@@ -891,7 +899,7 @@ func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter,
 			}
 			ui.Errorf("Repository summary unavailable; falling back to execution history: %s", projectionErr)
 		}
-		stats, err := reader.Latest(ctx)
+		stats, err := reader.LatestFor(ctx, scope)
 		if err != nil {
 			return errors.Join(projectionErr, err)
 		}

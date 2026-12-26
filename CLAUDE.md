@@ -66,8 +66,11 @@ not guarded. Lock files are never deleted.
 reads the per-key terminal projection plus active executions from one read
 snapshot. Check the projection readiness marker in the same snapshot; during
 backfill or operator rollback use the historical indexed query and page counts.
-Do not cache time-dependent health. Keep the 6,000 repositories × 100 executions
-benchmarks and old/new response parity tests. See [database upgrade](docs/database-upgrade.md).
+Scope both paths to search-matching configuration keys and group descendants.
+Do not cache time-dependent health. Jobs without text search gets exact counts
+from transactional status counters in the same snapshot as its page rows.
+Keep the 6,000 repositories × 100 executions benchmarks and old/new response
+parity tests. See [database upgrade](docs/database-upgrade.md).
 
 Server cron, `POST /api/jobs`, and `POST /api/jobs/bulk` all enqueue through the
 same `Executor`. `cocurrencyNum` (intentional legacy spelling) caps actual

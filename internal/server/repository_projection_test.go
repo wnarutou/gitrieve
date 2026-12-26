@@ -75,6 +75,45 @@ func TestRepositoryPageUsesProjectionWhenReady(t *testing.T) {
 	require.Equal(t, "detail", result.Repositories[0].LastErrorMessage)
 }
 
+func TestRepositoryPageOnlyReadsSearchMatchingRepositoriesAndGroupMembers(t *testing.T) {
+	d, err := db.Initialize(":memory:")
+	require.NoError(t, err)
+	defer d.Close()
+	a := NewAPI(&config.Config{Repository: []typedef.Repository{
+		{Name: "match group", URL: "host/org", Type: typedef.TypeOrg},
+		{Name: "match exact", URL: "host/org/repo"},
+		{Name: "unmatched", URL: "host/unmatched/repo"},
+	}}, d, nil)
+	defer a.Close()
+	_, err = d.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,status) VALUES
+		('first','repo','host/org/repo','2026-08-01 01:00:00','completed'),
+		('active','repo','host/org/repo','2026-08-01 02:00:00','pending'),
+		('member','removed','host/org/removed','2026-08-01 03:00:00','failed'),
+		('anchor','anchor','host/org','not a timestamp','failed'),
+		('neighbor','neighbor','host/org-other/repo','not a timestamp','running'),
+		('unmatched','unmatched','host/unmatched/repo','not a timestamp','running'),
+		('old','old','host/retired/repo','not a timestamp','failed')`)
+	require.NoError(t, err)
+
+	for _, mode := range []string{"on", "history"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			require.NoError(t, d.ConfigureRepositoryProjection(ctx, mode))
+			page, err := a.repositoryPage(ctx, RepositoryHealthFilter{Search: "MATCH ", Sort: "name", Direction: "asc"},
+				1, 20, time.Date(2026, 8, 1, 4, 0, 0, 0, time.UTC))
+			require.NoError(t, err)
+			require.Equal(t, 2, page.Summary.Total)
+			require.Equal(t, 1, page.Summary.Failed)
+			require.Equal(t, 1, page.Summary.Pending)
+			require.Len(t, page.Repositories, 2)
+			require.Equal(t, "active", page.Repositories[0].LatestExecutionID)
+			require.Equal(t, int64(2), page.Repositories[0].TotalRuns)
+			require.Equal(t, "member", page.Repositories[1].LatestExecutionID)
+			require.Equal(t, int64(3), page.Repositories[1].TotalRuns)
+		})
+	}
+}
+
 func TestBulkCandidateNeverSucceededUsesHistoryBeforeLatestFailure(t *testing.T) {
 	d, err := db.Initialize(":memory:")
 	require.NoError(t, err)

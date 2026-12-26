@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -31,6 +33,7 @@ INSERT OR IGNORE INTO repository_projection_state(id,ready)
 
 const projectionColumns = `repo_key, latest_id, latest_start, latest_end, latest_status, last_success, total_runs, success_runs, failed_runs`
 const terminalPredicate = `status NOT IN ('pending', 'running')`
+const activeRepositoryPredicate = `repo_key <> '' AND status IN ('pending','running')`
 
 // Compute one key from canonical history. The normal completion path uses a
 // delta; only backfill and edits to existing terminal rows need this query.
@@ -97,10 +100,15 @@ func installListReadSchema(d *DB) error {
 	 (type='trigger' AND name IN ('repo_terminal_insert','repo_terminal_delete','repo_terminal_update_old','repo_terminal_update_new'))`).Scan(&objects); err != nil {
 		return err
 	}
-	// CREATE INDEX is indivisible. Build it once before the scheduler starts.
+	// CREATE INDEX is indivisible. Build new indexes before the scheduler starts.
 	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_executions_start ON executions(start_time DESC);` +
+		`CREATE INDEX IF NOT EXISTS idx_executions_status_start ON executions(status, start_time DESC);` +
+		`CREATE INDEX IF NOT EXISTS idx_executions_active_repo_start ON executions(repo_key, start_time DESC, id DESC) WHERE ` + activeRepositoryPredicate + `;` +
 		repositoryProjectionSchema + repositoryProjectionTriggers()); err != nil {
 		return err
+	}
+	if err := installJobCountSchema(tx); err != nil {
+		return fmt.Errorf("install job counts: %w", err)
 	}
 	if objects != 6 {
 		if _, err := tx.Exec(`UPDATE repository_projection_state SET cursor='',
@@ -220,26 +228,48 @@ func (d *DB) advanceRepositoryProjection(ctx context.Context, batch int) (bool, 
 	return ready, tx.Commit()
 }
 
-// Preserve the raw timestamp and ID ordering of the historical SQLite query.
-// Select last_success directly from its DATETIME column: aggregating it would
-// lose the column type that lets the driver decode legacy timestamp strings.
-const projectedRepositoryQuery = `WITH candidates AS (
- SELECT repo_key,latest_id,latest_start,latest_end,latest_status,total_runs,success_runs,failed_runs
- FROM repository_terminal_stats
- UNION ALL
- SELECT repo_key,id,start_time,end_time,status,1,0,0 FROM executions INDEXED BY idx_executions_status
- WHERE status IN ('pending','running') AND repo_key<>''
-), merged AS (
- SELECT *,ROW_NUMBER() OVER (PARTITION BY repo_key ORDER BY latest_start DESC,latest_id DESC) AS ordinal,
-  SUM(total_runs) OVER by_key AS total,SUM(success_runs) OVER by_key AS ok,SUM(failed_runs) OVER by_key AS bad
- FROM candidates WINDOW by_key AS (PARTITION BY repo_key)
-)
-SELECT m.latest_id,m.repo_key,m.latest_start,m.latest_end,m.latest_status,NULL,t.last_success,m.total,m.ok,m.bad,m.ok>0
-FROM merged AS m LEFT JOIN repository_terminal_stats AS t ON t.repo_key=m.repo_key WHERE m.ordinal=1`
+// RepositoryRunScope identifies direct repositories and organization/user
+// roots. A group includes historical descendants, not the root's own runs.
+// A nil scope selects all keys; an empty scope selects none.
+type RepositoryRunScope struct {
+	Keys   []string
+	Groups []string
+}
+
+const allProjectedKeys = `SELECT repo_key FROM repository_terminal_stats
+ UNION SELECT repo_key FROM executions INDEXED BY idx_executions_active_repo_start WHERE ` + activeRepositoryPredicate
+const exactRepositoryKeys = `SELECT value FROM json_each(?1) WHERE value <> ''`
+const groupProjectedKeys = `
+ UNION SELECT t.repo_key FROM json_each(?2) AS g CROSS JOIN repository_terminal_stats AS t
+  WHERE t.repo_key >= g.value || '/' AND t.repo_key < g.value || '0'
+ UNION SELECT executions.repo_key FROM json_each(?2) AS g
+  CROSS JOIN executions INDEXED BY idx_executions_active_repo_start
+  WHERE ` + activeRepositoryPredicate + `
+    AND repo_key >= g.value || '/' AND repo_key < g.value || '0'`
+
+// For each requested key, seek directly to the summary and the latest active
+// run, using the historical raw SQLite timestamp/ID ordering. Active counts
+// visit only the partial index. Read timestamps directly from DATETIME
+// columns so SQLite's driver also decodes legacy timestamp strings.
+const projectedRepositorySelect = `
+SELECT k.repo_key, COALESCE(a.id,t.latest_id), COALESCE(a.status,t.latest_status),
+ t.latest_start,t.latest_end,a.start_time,a.end_time,a.id IS NOT NULL,t.last_success,
+ COALESCE(t.total_runs,0) + (
+  SELECT COUNT(*) FROM executions INDEXED BY idx_executions_active_repo_start
+  WHERE repo_key=k.repo_key AND ` + activeRepositoryPredicate + `),
+ COALESCE(t.success_runs,0),COALESCE(t.failed_runs,0)
+FROM wanted AS k
+LEFT JOIN repository_terminal_stats AS t ON t.repo_key=k.repo_key
+LEFT JOIN executions AS a ON a.id=(
+ SELECT id FROM executions INDEXED BY idx_executions_active_repo_start
+ WHERE repo_key=k.repo_key AND ` + activeRepositoryPredicate + `
+ ORDER BY start_time DESC,id DESC LIMIT 1
+) AND (t.repo_key IS NULL OR (a.start_time,a.id) > (t.latest_start,t.latest_id))
+WHERE t.repo_key IS NOT NULL OR a.id IS NOT NULL`
 
 // Projected returns fast=false when the history fallback is required. The
 // readiness check and the facts share a read snapshot.
-func (r *RepositoryRunReader) Projected(ctx context.Context) (map[string]RepositoryRunStats, bool, error) {
+func (r *RepositoryRunReader) Projected(ctx context.Context, scope *RepositoryRunScope) (map[string]RepositoryRunStats, bool, error) {
 	var use bool
 	if err := r.tx.QueryRowContext(ctx, `SELECT ready=1 AND mode=2 FROM repository_projection_state WHERE id=1`).Scan(&use); err != nil {
 		return nil, false, err
@@ -247,8 +277,84 @@ func (r *RepositoryRunReader) Projected(ctx context.Context) (map[string]Reposit
 	if !use {
 		return nil, false, nil
 	}
-	result, err := queryRepositoryRunStats(ctx, r.tx, projectedRepositoryQuery)
-	return result, true, err
+	if scope != nil && len(scope.Keys) == 0 && len(scope.Groups) == 0 {
+		return nil, true, nil
+	}
+	stats, err := r.queryProjected(ctx, scope)
+	return stats, true, err
+}
+
+func (r *RepositoryRunReader) queryProjected(ctx context.Context, scope *RepositoryRunScope) (map[string]RepositoryRunStats, error) {
+	keysQuery := allProjectedKeys
+	var args []any
+	if scope != nil {
+		var err error
+		args, err = scope.queryArgs()
+		if err != nil {
+			return nil, err
+		}
+		keysQuery = exactRepositoryKeys
+		if len(scope.Groups) != 0 {
+			keysQuery += groupProjectedKeys
+		}
+	}
+	rows, err := r.tx.QueryContext(ctx, `WITH wanted(repo_key) AS (`+keysQuery+`) `+projectedRepositorySelect, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stats := make(map[string]RepositoryRunStats)
+	for rows.Next() {
+		var key string
+		var latest RepositoryRunStats
+		var terminalStart, terminalEnd, activeStart, activeEnd, lastSuccess any
+		var activeWins bool
+		if err := rows.Scan(&key, &latest.LatestExecutionID, &latest.LatestStatus,
+			&terminalStart, &terminalEnd, &activeStart, &activeEnd, &activeWins, &lastSuccess,
+			&latest.TotalRuns, &latest.SuccessRuns, &latest.FailedRuns); err != nil {
+			return nil, err
+		}
+		start, end := terminalStart, terminalEnd
+		if activeWins {
+			start, end = activeStart, activeEnd
+		}
+		var ok bool
+		if latest.LatestStart, ok = start.(time.Time); !ok {
+			return nil, fmt.Errorf("invalid latest start time type %T for repository %q", start, key)
+		}
+		var latestEnd sql.NullTime
+		if err := latestEnd.Scan(end); err != nil {
+			return nil, fmt.Errorf("scan latest end time for repository %q: %w", key, err)
+		}
+		if latestEnd.Valid {
+			latest.LatestEnd = &latestEnd.Time
+		}
+		latest.LastSuccess, err = nullableAggregateTime(lastSuccess)
+		if err != nil {
+			return nil, fmt.Errorf("scan last success for repository %q: %w", key, err)
+		}
+		latest.HasSuccess = latest.SuccessRuns > 0
+		stats[key] = latest
+	}
+	return stats, rows.Err()
+}
+
+func (s RepositoryRunScope) queryArgs() ([]any, error) {
+	// JSON arrays keep the statement size and binding count fixed even
+	// for configurations with thousands of watched repositories.
+	keys, err := json.Marshal(s.Keys)
+	if err != nil {
+		return nil, err
+	}
+	args := []any{string(keys)}
+	if len(s.Groups) != 0 {
+		groups, err := json.Marshal(s.Groups)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, string(groups))
+	}
+	return args, nil
 }
 
 // LatestErrors fetches display detail only for the visible executions.

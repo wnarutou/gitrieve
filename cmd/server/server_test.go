@@ -187,7 +187,7 @@ func TestServerAutomaticallyBackfillsRepoHistoryOnUpgrade(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 	ctx := context.Background()
 	require.NoError(t, s.database.ReadRepositoryRuns(ctx, func(r *db.RepositoryRunReader) error {
-		rows, fast, err := r.Projected(ctx)
+		rows, fast, err := r.Projected(ctx, &db.RepositoryRunScope{Keys: []string{repoKey}})
 		require.NoError(t, err)
 		require.True(t, fast)
 		require.Equal(t, "previous", rows[repoKey].LatestExecutionID)

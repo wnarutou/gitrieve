@@ -305,7 +305,9 @@ const repositoryRunStatsQuery = `
 		)
 		FROM repo_keys AS previous
 		WHERE previous.repo_key IS NOT NULL
-	)` + repositoryLatestRunColumns + `, 0, 0, 0,
+	)` + repositoryLatestStatsSelect
+
+const repositoryLatestStatsSelect = repositoryLatestRunColumns + `, 0, 0, 0,
 	       EXISTS (
 		       SELECT 1
 		       FROM executions AS completed_run INDEXED BY idx_executions_repo_status_end
@@ -313,6 +315,22 @@ const repositoryRunStatsQuery = `
 	       )
 	FROM repo_keys AS keys` + repositoryLatestRunJoin + `
 	WHERE keys.repo_key IS NOT NULL`
+
+// For each watched group, keep the same seek-to-next-key algorithm as the
+// unscoped fallback, but stop at the end of the group's binary prefix range.
+const historicalGroupKeys = `member_keys(repo_key, upper_key) AS (
+	SELECT (
+		SELECT repo_key FROM executions INDEXED BY idx_executions_repo_start
+		WHERE repo_key >= g.value || '/' AND repo_key < g.value || '0'
+		ORDER BY repo_key LIMIT 1
+	), g.value || '0' FROM json_each(?2) AS g
+	UNION ALL
+	SELECT (
+		SELECT repo_key FROM executions INDEXED BY idx_executions_repo_start
+		WHERE repo_key > m.repo_key AND repo_key < m.upper_key
+		ORDER BY repo_key LIMIT 1
+	), m.upper_key FROM member_keys AS m WHERE m.repo_key IS NOT NULL
+), `
 
 // RepositoryRunStats loads the latest execution and cumulative outcome counts
 // for every repository key in one indexed query.
@@ -336,6 +354,24 @@ func (d *DB) ReadRepositoryRuns(ctx context.Context, read func(*RepositoryRunRea
 // leaving cumulative counts unset.
 func (r *RepositoryRunReader) Latest(ctx context.Context) (map[string]RepositoryRunStats, error) {
 	return queryRepositoryRunStats(ctx, r.tx, repositoryRunStatsQuery)
+}
+
+// LatestFor applies the configured scope even when the projection is not ready.
+func (r *RepositoryRunReader) LatestFor(ctx context.Context, scope RepositoryRunScope) (map[string]RepositoryRunStats, error) {
+	if len(scope.Keys) == 0 && len(scope.Groups) == 0 {
+		return nil, nil
+	}
+	args, err := scope.queryArgs()
+	if err != nil {
+		return nil, err
+	}
+	prefix, keys := `WITH RECURSIVE `, exactRepositoryKeys
+	if len(scope.Groups) != 0 {
+		prefix += historicalGroupKeys
+		keys += ` UNION SELECT repo_key FROM member_keys WHERE repo_key IS NOT NULL`
+	}
+	query := prefix + `repo_keys(repo_key) AS (` + keys + `) ` + repositoryLatestStatsSelect
+	return queryRepositoryRunStats(ctx, r.tx, query, args...)
 }
 
 func (r *RepositoryRunReader) Counts(ctx context.Context, key string, descendants bool) (total, success, failed int64, err error) {
@@ -365,8 +401,8 @@ func repositoryRunCountsQuery(key string, descendants bool) (string, []any) {
 
 func queryRepositoryRunStats(ctx context.Context, source interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, query string) (map[string]RepositoryRunStats, error) {
-	rows, err := source.QueryContext(ctx, query)
+}, query string, args ...any) (map[string]RepositoryRunStats, error) {
+	rows, err := source.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query repository run stats: %w", err)
 	}

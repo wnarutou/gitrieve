@@ -71,7 +71,26 @@ func (a *API) repositoryCatalogSnapshot() *repositoryCatalog {
 	return a.catalog
 }
 
-func (c *repositoryCatalog) match(stats map[string]db.RepositoryRunStats, search string, now time.Time, attentionOrder bool) []RepositoryOverview {
+func (e repositoryCatalogEntry) matches(needle string) bool {
+	return needle == "" || strings.Contains(e.lowerName, needle) || strings.Contains(e.lowerURL, needle)
+}
+
+func (c *repositoryCatalog) runScope(needle string) db.RepositoryRunScope {
+	var scope db.RepositoryRunScope
+	for _, e := range c.entries {
+		if e.key == "" || !e.matches(needle) {
+			continue
+		}
+		if e.group {
+			scope.Groups = append(scope.Groups, e.key)
+		} else {
+			scope.Keys = append(scope.Keys, e.key)
+		}
+	}
+	return scope
+}
+
+func (c *repositoryCatalog) match(stats map[string]db.RepositoryRunStats, needle string, now time.Time, attentionOrder bool) []RepositoryOverview {
 	groups := make(map[string]db.RepositoryRunStats, len(c.groupKeys))
 	if len(c.groupKeys) > 0 {
 		for key, member := range stats {
@@ -85,14 +104,17 @@ func (c *repositoryCatalog) match(stats map[string]db.RepositoryRunStats, search
 			}
 		}
 	}
-	needle := strings.ToLower(search)
-	matched := make([]RepositoryOverview, 0, len(c.entries))
+	capacity := len(c.entries)
+	if needle != "" {
+		capacity = min(capacity, len(stats)+20)
+	}
+	matched := make([]RepositoryOverview, 0, capacity)
 	for i := range c.entries {
 		if attentionOrder {
 			i = c.attentionOrder[i]
 		}
 		e := c.entries[i]
-		if needle != "" && !strings.Contains(e.lowerName, needle) && !strings.Contains(e.lowerURL, needle) {
+		if !e.matches(needle) {
 			continue
 		}
 		source := stats

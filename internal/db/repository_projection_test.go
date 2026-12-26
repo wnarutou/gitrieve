@@ -53,7 +53,7 @@ func TestRepositoryProjectionResumesLegacyDatabase(t *testing.T) {
 	require.NoError(t, d.QueryRow(`SELECT COUNT(*) FROM executions`).Scan(&count))
 	require.Equal(t, 3, count)
 	require.NoError(t, d.ReadRepositoryRuns(ctx, func(r *RepositoryRunReader) error {
-		stats, fast, err := r.Projected(ctx)
+		stats, fast, err := r.Projected(ctx, nil)
 		require.Empty(t, stats)
 		require.False(t, fast)
 		return err
@@ -100,7 +100,7 @@ func compareRepositoryProjection(t *testing.T, d *DB) {
 	expected, err := d.RepositoryRunStats(ctx)
 	require.NoError(t, err)
 	require.NoError(t, d.ReadRepositoryRuns(ctx, func(r *RepositoryRunReader) error {
-		got, fast, err := r.Projected(ctx)
+		got, fast, err := r.Projected(ctx, nil)
 		require.NoError(t, err)
 		require.True(t, fast)
 		for k, v := range expected {
@@ -134,7 +134,7 @@ func TestRepositoryProjectionRollbackAndStartupReconciliation(t *testing.T) {
 	require.Equal(t, 1, n)
 	require.NoError(t, d.ConfigureRepositoryProjection(ctx, "on"))
 	checkFallback := func(r *RepositoryRunReader) error {
-		_, fast, err := r.Projected(ctx)
+		_, fast, err := r.Projected(ctx, nil)
 		require.False(t, fast)
 		return err
 	}
@@ -154,16 +154,24 @@ func TestJobsFirstPageUsesTimeIndex(t *testing.T) {
 	d, err := Initialize(":memory:")
 	require.NoError(t, err)
 	defer d.Close()
-	rows, err := d.Query(`EXPLAIN QUERY PLAN SELECT id,job_name,repo_key,start_time,end_time,status,error_message FROM executions ORDER BY start_time DESC,rowid ASC LIMIT 20`)
-	require.NoError(t, err)
-	defer rows.Close()
-	require.True(t, rows.Next())
-	var id, parent, aux int
-	var detail string
-	require.NoError(t, rows.Scan(&id, &parent, &aux, &detail))
-	require.Contains(t, detail, "idx_executions_start")
-	require.False(t, rows.Next())
-	require.NoError(t, rows.Err())
+	for _, tc := range []struct{ where, index string }{
+		{"", "idx_executions_start"},
+		{" WHERE status='running'", "idx_executions_status_start"},
+	} {
+		t.Run(tc.index, func(t *testing.T) {
+			rows, err := d.Query(`EXPLAIN QUERY PLAN SELECT id,job_name,repo_key,start_time,end_time,status,error_message FROM executions` +
+				tc.where + ` ORDER BY start_time DESC,rowid ASC LIMIT 20 OFFSET 0`)
+			require.NoError(t, err)
+			defer rows.Close()
+			require.True(t, rows.Next())
+			var id, parent, aux int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &aux, &detail))
+			require.Contains(t, detail, tc.index)
+			require.False(t, rows.Next(), "expected an index-ordered page without a temp sort")
+			require.NoError(t, rows.Err())
+		})
+	}
 }
 
 func TestRepositoryBackfillBatchFailureDoesNotPublishPartialRows(t *testing.T) {
@@ -201,14 +209,14 @@ func TestRepositoryProjectionReadDoesNotMixConcurrentCommit(t *testing.T) {
 	_, err = d.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,status) VALUES('first','repo',?,'2026-01-01 00:00:00','running')`, key)
 	require.NoError(t, err)
 	require.NoError(t, d.ReadRepositoryRuns(ctx, func(r *RepositoryRunReader) error {
-		before, fast, err := r.Projected(ctx)
+		before, fast, err := r.Projected(ctx, nil)
 		require.NoError(t, err)
 		require.True(t, fast)
 		require.Equal(t, "running", before[key].LatestStatus)
 		// Commit after the read snapshot is open but before its detail lookup.
 		_, err = d.ExecContext(ctx, `UPDATE executions SET status='failed',end_time='2026-01-01 01:00:00',error_message='new' WHERE id='first'`)
 		require.NoError(t, err)
-		after, fast, err := r.Projected(ctx)
+		after, fast, err := r.Projected(ctx, nil)
 		require.NoError(t, err)
 		require.True(t, fast)
 		require.Equal(t, before, after)
