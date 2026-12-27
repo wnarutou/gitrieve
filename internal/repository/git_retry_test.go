@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-git/v5"
+	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
@@ -26,6 +29,45 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/wnarutou/gitrieve/internal/typedef"
 )
+
+func TestWikiDiscoveryLogsHTTPFailureStageOnEachAttempt(t *testing.T) {
+	var wikiDiscoveryRetried atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("test discovery must be anonymous")
+		}
+		// First close the connection without an HTTP response. The retry
+		// receives a real HTTP error, which must not be reported as EOF.
+		if !wikiDiscoveryRetried.Swap(true) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		http.Error(w, "private-response-body", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	sink := captureSyncLogs(t)
+	previous := client.Protocols["http"]
+	client.InstallProtocol("http", githttp.NewClient(server.Client()))
+	t.Cleanup(func() { client.InstallProtocol("http", previous) })
+	remote := git.NewRemote(memory.NewStorage(), &gitconfig.RemoteConfig{
+		Name: "origin", URLs: []string{server.URL + "/private-repo.wiki"},
+	})
+	_, err := listBranchReferences(context.Background(), remote, &gitAccounts{tokens: []string{""}}, "wiki")
+	require.Error(t, err)
+	log := strings.Join(sink.snapshot(), "\n")
+	require.Contains(t, log, "Git wiki reference discovery: attempt=1")
+	require.Contains(t, log, "stage=await-response-headers category=eof status=0")
+	require.Contains(t, log, "Git wiki reference discovery: attempt=2")
+	require.Contains(t, log, "stage=http-response category=http-error status=503")
+	for _, secret := range []string{server.URL, "private-repo", "private-response-body"} {
+		require.NotContains(t, log, secret)
+	}
+}
 
 // Keep real clone/list/fetch and on-disk cache behavior, replacing only
 // the remote transport with an embedded Git server and injected failures.

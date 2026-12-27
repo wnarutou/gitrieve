@@ -17,6 +17,8 @@ import (
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport"
+	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
+	"github.com/wnarutou/gitrieve/internal/httpdiag"
 	"github.com/wnarutou/gitrieve/internal/ui"
 )
 
@@ -401,10 +403,16 @@ func syncBranches(ctx context.Context, repo *git.Repository, allBranches bool, p
 func listBranchReferences(ctx context.Context, remote *git.Remote, accounts *gitAccounts, component string) ([]*plumbing.Reference, error) {
 	ui.Printf("Sync phase: remote reference discovery started")
 	var refs []*plumbing.Reference
+	attempt := 0
 	err := accounts.do(ctx, func(auth transport.AuthMethod) error {
 		return retryGitEOF(ctx, component+" reference discovery", func() error {
+			attempt++
+			requestCtx, trace := httpdiag.Start(ctx)
 			var err error
-			refs, err = remote.ListContext(ctx, &git.ListOptions{Auth: auth})
+			refs, err = remote.ListContext(requestCtx, &git.ListOptions{Auth: auth})
+			if err != nil && err != transport.ErrEmptyRemoteRepository {
+				logBranchDiscoveryFailure(trace, component, attempt, err)
+			}
 			return err
 		})
 	})
@@ -413,6 +421,24 @@ func listBranchReferences(ctx context.Context, remote *git.Remote, accounts *git
 		return nil, nil
 	}
 	return refs, err
+}
+
+func logBranchDiscoveryFailure(trace *httpdiag.Trace, component string, attempt int, err error) {
+	diagnosticErr := err
+	var unexpected *plumbing.UnexpectedError
+	if errors.As(err, &unexpected) && unexpected != nil {
+		// go-git v5.16's UnexpectedError does not implement Unwrap.
+		// Inspect diagnostic data only; never change the retry/skip error.
+		switch inner := unexpected.Err.(type) {
+		case *githttp.Err:
+			if inner != nil {
+				trace.ObserveResponse(inner.Response)
+			}
+		default:
+			diagnosticErr = inner
+		}
+	}
+	trace.LogFailure(fmt.Sprintf("Git %s reference discovery: attempt=%d", component, attempt), diagnosticErr)
 }
 
 func logMissingTrackingBranches(ctx context.Context, repo *git.Repository, branches []plumbing.ReferenceName) error {

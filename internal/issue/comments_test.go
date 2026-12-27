@@ -97,6 +97,28 @@ func TestSyncCommentsLogs503RetryAfterAndExhaustion(t *testing.T) {
 	require.Contains(t, log, "issue #317 page 1: attempt=1 status=503 action=retry wait=1s")
 	require.Contains(t, log, "issue #317 page 1: attempt=2 status=503 action=exhausted")
 	require.Contains(t, log, "GitHub Request ID: request-2")
+	require.Contains(t, log, "stage=http-response category=http-error status=503")
+}
+
+func TestCommentTransportEOFHasSafeDiagnostics(t *testing.T) {
+	ctx, _, sink := setupCommentSync(t, func(req *http.Request) *http.Response {
+		t.Fatal("expected to use the isolated client's transport")
+		return nil
+	})
+	ctx = config.WithExecutionSnapshot(ctx, config.NewExecutionSnapshot(&config.Config{
+		RetryMaxCount: 1, RetryBaseDelay: time.Millisecond,
+	}))
+	const token = "private-comment-token"
+	base := gh.NewClient(&http.Client{Transport: commentRoundTripper(func(req *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("private-proxy-detail: %w", io.EOF)
+	})})
+	_, _, err := listIssueComments(ctx, base, []githubapi.Account{{Token: token}}, "test", "repo", 149, nil)
+	require.ErrorIs(t, err, io.EOF)
+	log := strings.Join(sink.messages, "\n")
+	require.Equal(t, 2, strings.Count(log, "stage=before-http category=eof status=0"))
+	require.Contains(t, log, "attempt=2 status=0 action=exhausted")
+	require.NotContains(t, log, token)
+	require.NotContains(t, log, "private-proxy-detail")
 }
 
 func TestSyncCommentNotFoundRetry(t *testing.T) {

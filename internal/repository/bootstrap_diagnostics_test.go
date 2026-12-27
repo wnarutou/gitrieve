@@ -97,7 +97,7 @@ func TestInitialDeepenLogsRedactedNativeStderr(t *testing.T) {
 	}
 }
 
-func TestInitialDeepenStderrKeepsUnknownDiagnosticAndDropsSensitiveDetails(t *testing.T) {
+func TestInitialDeepenStderrKeepsLocalDiagnosticAndDropsSensitiveDetails(t *testing.T) {
 	sink := captureSyncLogs(t)
 	attempt := nativeGitAttempt{phase: "initial-deepen"}
 	stderr := "remote: secret sent in sideband\r\n" +
@@ -112,7 +112,7 @@ func TestInitialDeepenStderrKeepsUnknownDiagnosticAndDropsSensitiveDetails(t *te
 		"fatal: disk quota exceeded\r\n"
 	logNativeGitFailure(attempt.bind(context.Background()), "fetch", time.Second, 128, stderr, "customPrivateCredential", "encodedPrivateCredential")
 	log := strings.Join(sink.snapshot(), "\n")
-	require.Contains(t, log, "category=unknown")
+	require.Contains(t, log, "category=disk-quota")
 	require.Contains(t, log, "stderr_tail=")
 	require.Contains(t, log, "pack write failed")
 	require.Contains(t, log, "could not read loose object")
@@ -173,6 +173,16 @@ func TestClassifyNativeGitStderr(t *testing.T) {
 		{"git-only pack failure", "error: index-pack died\n", "index-pack-failed", 0, 0, "index-pack-failed"},
 		{"ignore remote text", "remote: error: RPC failed; HTTP 429 curl 22 early EOF\nfatal: cannot read the remote\n",
 			"unknown", 0, 0, ""},
+		{"remote disk error is not local", "fatal: remote error: no space left on device\n",
+			"unknown", 0, 0, ""},
+		{"disk full with pack fallout", "fatal: unable to write pack file: No space left on device\nfatal: fetch-pack: invalid index-pack output\n",
+			"disk-full", 0, 0, "index-pack-failed"},
+		{"local shallow lock", "fatal: Unable to create 'C:/private/.git/shallow.lock': File exists.\n",
+			"local-lock", 0, 0, ""},
+		{"pinned object", "fatal: remote error: upload-pack: not our ref 0123456789abcdef0123456789abcdef01234567\n",
+			"pinned-object-unavailable", 0, 0, ""},
+		{"proxy tunnel", "fatal: unable to access 'https://secret.test/': CONNECT tunnel failed, response 407\n",
+			"proxy-connect", 0, 407, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := classifyNativeGitStderr(tt.stderr)

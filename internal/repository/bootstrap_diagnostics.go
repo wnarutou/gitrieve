@@ -20,7 +20,7 @@ type nativeGitAttemptKey struct{}
 type nativeGitAttempt struct {
 	phase                             string
 	depth, shallowBoundaries, targets int
-	batch                             int
+	batch, number                     int
 	oidPrefix                         string
 }
 
@@ -55,9 +55,16 @@ var (
 
 func classifyNativeGitStderr(stderr string) (d nativeGitDiagnostics) {
 	var trustedFormat strings.Builder
+	pinnedObjectUnavailable := false
 	for _, line := range strings.Split(strings.ToLower(stderr), "\n") {
 		// Sideband text prefixed with "remote:" is not a client diagnostic.
 		if !strings.HasPrefix(line, "error: ") && !strings.HasPrefix(line, "fatal: ") && !strings.HasPrefix(line, "fetch-pack: ") {
+			continue
+		}
+		if detail, ok := strings.CutPrefix(line, "fatal: remote error: "); ok {
+			// A server error printed by Git is not evidence that e.g. the
+			// local disk is full. Recognize only the expected fetch rejection.
+			pinnedObjectUnavailable = pinnedObjectUnavailable || strings.HasPrefix(detail, "upload-pack: not our ref ")
 			continue
 		}
 		if strings.HasPrefix(line, "fatal: unable to access '") {
@@ -96,8 +103,18 @@ func classifyNativeGitStderr(stderr string) (d nativeGitDiagnostics) {
 		d.signals = append(d.signals, "index-pack-failed")
 	}
 	switch {
+	case strings.Contains(msg, "no space left on device") || strings.Contains(msg, "not enough space on the disk"):
+		d.category = "disk-full"
+	case strings.Contains(msg, "disk quota exceeded"):
+		d.category = "disk-quota"
+	case strings.Contains(msg, "cannot lock ref") || strings.Contains(msg, "unable to create") && strings.Contains(msg, ".lock"):
+		d.category = "local-lock"
+	case pinnedObjectUnavailable || strings.Contains(msg, "request for unadvertised object") || strings.Contains(msg, "upload-pack: not our ref"):
+		d.category = "pinned-object-unavailable"
 	case d.curl == 5 || strings.Contains(msg, "could not resolve proxy"):
 		d.category = "proxy-dns"
+	case d.http == 407 || strings.Contains(msg, "connect tunnel failed") || strings.Contains(msg, "proxy connect aborted"):
+		d.category = "proxy-connect"
 	case d.curl == 6 || strings.Contains(msg, "could not resolve host"):
 		d.category = "host-dns"
 	case d.curl == 7 || strings.Contains(msg, "failed to connect"):
@@ -207,6 +224,8 @@ func logNativeGitFailure(ctx context.Context, command string, elapsed time.Durat
 		d.category = "canceled"
 	} else if ctx.Err() == context.DeadlineExceeded {
 		d.category = "deadline-exceeded"
+	} else if exit < 0 && stderr == "" {
+		d.category = "process-no-exit-status"
 	}
 
 	var fields strings.Builder
@@ -231,6 +250,10 @@ func logNativeGitFailure(ctx context.Context, command string, elapsed time.Durat
 	if len(d.signals) != 0 {
 		fmt.Fprintf(&fields, " git_signals=%s", strings.Join(d.signals, ","))
 	}
+	if a.number > 0 {
+		fmt.Fprintf(&fields, " attempt=%d", a.number)
+	}
+	fmt.Fprintf(&fields, " captured_stderr_bytes=%d", len(stderr))
 	if a.phase == "initial-deepen" && stderr != "" {
 		tail := redactedNativeGitStderrTail(stderr, secrets)
 		if tail == "" {

@@ -17,12 +17,10 @@ import (
 	"github.com/wnarutou/gitrieve/internal/githubapi"
 	"github.com/wnarutou/gitrieve/internal/lock"
 	"github.com/wnarutou/gitrieve/internal/maintenance"
-	"github.com/wnarutou/gitrieve/internal/retry"
 	"github.com/wnarutou/gitrieve/internal/scm"
 	"github.com/wnarutou/gitrieve/internal/storage"
 	"github.com/wnarutou/gitrieve/internal/typedef"
 	"github.com/wnarutou/gitrieve/internal/ui"
-	"golang.org/x/oauth2"
 )
 
 // Define structures for storing query results
@@ -292,10 +290,7 @@ func Sync(ctx context.Context, repo typedef.Repository, storages []typedef.Multi
 	}
 
 	accounts := config.GetGitHubAccountsContext(ctx)
-	newClient := func(token string) *githubv4.Client {
-		src := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
-		return githubv4.NewClient(oauth2.NewClient(ctx, src))
-	}
+	repoLabel := r.Owner + "/" + r.Name
 
 	// Initialize variables for discussion list query
 	discussionVariables := map[string]interface{}{
@@ -307,18 +302,17 @@ func Sync(ctx context.Context, repo typedef.Repository, storages []typedef.Multi
 
 	// Fetch discussion list
 	fullyListed := false
-	for {
+	for page := 1; ; page++ {
 		if maintenance.Requested(ctx) {
 			break
 		}
 		var query discussionsQuery
-		err := retry.Do(ctx, config.GetRetryConfigContext(ctx), func() error {
-			return githubapi.Do(ctx, "graphql", accounts, func(token string) (githubapi.Observation, error) {
+		err := queryDiscussionPage(ctx, accounts, fmt.Sprintf("GraphQL list for %s page %d", repoLabel, page),
+			func(requestCtx context.Context, client *githubv4.Client) (githubapi.Observation, error) {
 				query = discussionsQuery{}
-				apiErr := newClient(token).Query(ctx, &query, discussionVariables)
+				apiErr := client.Query(requestCtx, &query, discussionVariables)
 				return graphQLObservation(query.RateLimit, apiErr), apiErr
 			})
-		})
 		if err != nil {
 			ui.Errorf("Error fetching discussions: %s", err)
 			return err
@@ -361,15 +355,14 @@ func Sync(ctx context.Context, repo typedef.Repository, storages []typedef.Multi
 			}
 
 			// Fetch comments
-			for {
+			for commentPage := 1; ; commentPage++ {
 				var commentQuery commentsQuery
-				err := retry.Do(ctx, config.GetRetryConfigContext(ctx), func() error {
-					return githubapi.Do(ctx, "graphql", accounts, func(token string) (githubapi.Observation, error) {
+				err := queryDiscussionPage(ctx, accounts, fmt.Sprintf("GraphQL comments for %s discussion #%d page %d", repoLabel, discussion.Number, commentPage),
+					func(requestCtx context.Context, client *githubv4.Client) (githubapi.Observation, error) {
 						commentQuery = commentsQuery{}
-						apiErr := newClient(token).Query(ctx, &commentQuery, commentVariables)
+						apiErr := client.Query(requestCtx, &commentQuery, commentVariables)
 						return graphQLObservation(commentQuery.RateLimit, apiErr), apiErr
 					})
-				})
 				if err != nil {
 					ui.Errorf("Error fetching comments for discussion %d: %s", discussion.Number, err)
 					return err
@@ -399,15 +392,14 @@ func Sync(ctx context.Context, repo typedef.Repository, storages []typedef.Multi
 					}
 
 					// Fetch replies
-					for {
+					for replyPage := 1; ; replyPage++ {
 						var replyQuery repliesQuery
-						err := retry.Do(ctx, config.GetRetryConfigContext(ctx), func() error {
-							return githubapi.Do(ctx, "graphql", accounts, func(token string) (githubapi.Observation, error) {
+						err := queryDiscussionPage(ctx, accounts, fmt.Sprintf("GraphQL replies for %s discussion #%d comment %d page %d", repoLabel, discussion.Number, comment.DatabaseId, replyPage),
+							func(requestCtx context.Context, client *githubv4.Client) (githubapi.Observation, error) {
 								replyQuery = repliesQuery{}
-								apiErr := newClient(token).Query(ctx, &replyQuery, replyVariables)
+								apiErr := client.Query(requestCtx, &replyQuery, replyVariables)
 								return graphQLObservation(replyQuery.RateLimit, apiErr), apiErr
 							})
-						})
 						if err != nil {
 							ui.Errorf("Error fetching replies for comment %d: %s", comment.DatabaseId, err)
 							return err

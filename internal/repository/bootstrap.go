@@ -71,10 +71,13 @@ func nativeGitRunner(accounts *gitAccounts, phase string) bootstrapRunner {
 func nativeBootstrapHistoryRunner(accounts *gitAccounts, run func(context.Context, string, transport.AuthMethod, ...string) (string, error)) bootstrapHistoryRunner {
 	return func(ctx context.Context, dir string, depth int, args func(int) []string) (int, bool, error) {
 		interrupted := false
+		number := 0
 		err := accounts.do(ctx, func(auth transport.AuthMethod) error {
 			return retryGitEOF(ctx, "initial clone batch", func() error {
+				number++
 				attempt := nativeGitAttemptFor(ctx)
 				attempt.depth = depth
+				attempt.number = number
 				_, err := run(attempt.bind(ctx), dir, auth, args(depth)...)
 				if retryableGitEOF(err) {
 					depth = max(1, depth/2)

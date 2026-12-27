@@ -10,6 +10,7 @@ import (
 	gh "github.com/google/go-github/v56/github"
 	"github.com/wnarutou/gitrieve/internal/config"
 	"github.com/wnarutou/gitrieve/internal/githubapi"
+	"github.com/wnarutou/gitrieve/internal/httpdiag"
 	"github.com/wnarutou/gitrieve/internal/retry"
 	"github.com/wnarutou/gitrieve/internal/ui"
 )
@@ -47,9 +48,16 @@ func listIssueComments(ctx context.Context, baseClient *gh.Client, accounts []gi
 			resp = nil
 			apiErr := githubapi.Do(ctx, "core", accounts, func(token string) (githubapi.Observation, error) {
 				client := githubapi.NewREST(baseClient, token)
+				requestCtx, trace := httpdiag.Start(ctx)
 				var requestErr error
-				comments, resp, requestErr = client.Issues.ListComments(ctx, owner, repo, number, opt)
+				comments, resp, requestErr = client.Issues.ListComments(requestCtx, owner, repo, number, opt)
 				logIssueRequest(operation, accounts, token, resp, requestErr)
+				if requestErr != nil {
+					if resp != nil {
+						trace.ObserveResponse(resp.Response)
+					}
+					trace.LogFailure(operation, requestErr)
+				}
 				return githubapi.ObserveREST(resp, requestErr), requestErr
 			})
 			if apiErr == nil {
