@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,17 +23,34 @@ func TestSyncFallsBackToBatchedFetchOnEOF(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("native Git is required for batched fetch")
 	}
+	t.Run("truncated pack", func(t *testing.T) { testSyncFallsBackToBatchedFetchOnEOF(t, nil) })
+	t.Run("wrapped HTTP EOF", func(t *testing.T) {
+		testSyncFallsBackToBatchedFetchOnEOF(t, plumbing.NewUnexpectedError(&url.Error{
+			Op: "Post", URL: "https://example.test/repo/git-upload-pack", Err: io.EOF,
+		}))
+	})
+}
+
+func testSyncFallsBackToBatchedFetchOnEOF(t *testing.T, fetchFailure error) {
+	t.Helper()
 	ctx := context.Background()
 	f := newRefFixture(t, "other", true)
 	enableFetchFiltering(t, f.remoteDir)
 	tip := commitRefFile(t, f.remote, f.remoteDir, "new archive contents")
 	original := client.Protocols["file"]
-	network := &eofTestTransport{Transport: original, truncatePackCall: 2, fail: func(call int) error {
-		if call <= 2 {
+	network := &eofTestTransport{Transport: original, fail: func(call int) error {
+		switch call {
+		case 1:
 			return nil
+		case 2:
+			return fetchFailure
+		default:
+			return io.ErrUnexpectedEOF
 		}
-		return io.ErrUnexpectedEOF
 	}}
+	if fetchFailure == nil {
+		network.truncatePackCall = 2
+	}
 	client.InstallProtocol("file", network)
 	t.Cleanup(func() { client.InstallProtocol("file", original) })
 

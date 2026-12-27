@@ -338,6 +338,7 @@ func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod,
 		}
 	}
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_NO_LAZY_FETCH=1", "LC_ALL=C")
+	var diagnosticSecrets []string
 	if auth != nil {
 		credentials, ok := auth.(*githubGitAuth)
 		if !ok {
@@ -347,13 +348,14 @@ func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod,
 		// The token is not in argv, the URL, or any repository file. Scope the
 		// header to GitHub HTTPS and disallow forwarding it on any redirect.
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_PARAMETERS='http.https://github.com/.extraHeader=Authorization: Basic "+token+"' 'http.followRedirects=false'")
+		diagnosticSecrets = []string{token, credentials.Password}
 	}
 	var stderr bootstrapErrorTail
 	cmd.Stderr = &stderr
 	started := time.Now()
 	out, err := cmd.Output()
 	if err != nil && network {
-		logNativeGitFailure(ctx, command, time.Since(started), cmd.ProcessState.ExitCode(), string(stderr))
+		logNativeGitFailure(ctx, command, time.Since(started), cmd.ProcessState.ExitCode(), string(stderr), diagnosticSecrets...)
 	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -67,6 +68,77 @@ func TestInitialHydrationLogsOnlyShortOIDOnNativeFailure(t *testing.T) {
 	require.Contains(t, log, "phase=initial-objects operation=fetch")
 	require.Contains(t, log, "batch=1 oid_prefix=abc123def456 http=503")
 	require.NotContains(t, log, oid)
+}
+
+func TestInitialDeepenLogsRedactedNativeStderr(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("native Git is required for deepen diagnostics")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "private-remote-body", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	sink := captureSyncLogs(t)
+	dir := t.TempDir()
+	_, err := runBootstrapGit(context.Background(), dir, nil, "init", "--template=")
+	require.NoError(t, err)
+
+	attempt := nativeGitAttempt{phase: "initial-deepen", depth: 50, shallowBoundaries: 186, targets: 3120}
+	_, err = runBootstrapGit(attempt.bind(context.Background()), dir, nil,
+		"fetch", "--deepen=50", "--", server.URL+"/private-repository?key=private-query")
+	require.Error(t, err)
+	log := strings.Join(sink.snapshot(), "\n")
+	require.Contains(t, log, "depth=50 shallow_boundaries=186 pinned_targets=3120")
+	require.Contains(t, log, "stderr_tail=")
+	require.Contains(t, log, "The requested URL returned error: 503")
+	for _, secret := range []string{server.URL, "private-repository", "private-query", "private-remote-body"} {
+		require.NotContains(t, log, secret)
+		require.NotContains(t, err.Error(), secret)
+	}
+}
+
+func TestInitialDeepenStderrKeepsUnknownDiagnosticAndDropsSensitiveDetails(t *testing.T) {
+	sink := captureSyncLogs(t)
+	attempt := nativeGitAttempt{phase: "initial-deepen"}
+	stderr := "remote: secret sent in sideband\r\n" +
+		"fatal: remote error: arbitrary server secret\r\n" +
+		"error: fake diagnostic\x1b[31m with a terminal control\r\n" +
+		"error: Authorization: Basic opaque-header-value\r\n" +
+		"error: Proxy-Authorization: Digest username=\"private-user\", response=\"private-digest\"\r\n" +
+		"error: pack write failed at '/srv/private/cache/.git/objects/tmp' for " +
+		"https://private-user:private-password@private-proxy.test/repo?token=private-query\r\n" +
+		"fatal: could not read loose object 0123456789abcdef0123456789abcdef01234567 at C:\\private-cache\\index.lock\r\n" +
+		"error: rejected ghp_samplePrivateToken or customPrivateCredential or encodedPrivateCredential in config\r\n" +
+		"fatal: disk quota exceeded\r\n"
+	logNativeGitFailure(attempt.bind(context.Background()), "fetch", time.Second, 128, stderr, "customPrivateCredential", "encodedPrivateCredential")
+	log := strings.Join(sink.snapshot(), "\n")
+	require.Contains(t, log, "category=unknown")
+	require.Contains(t, log, "stderr_tail=")
+	require.Contains(t, log, "pack write failed")
+	require.Contains(t, log, "could not read loose object")
+	require.Contains(t, log, "disk quota exceeded")
+	require.Len(t, sink.snapshot(), 1, "stderr must remain inside a single structured log record")
+	for _, secret := range []string{
+		"secret sent in sideband", "arbitrary server secret", "fake diagnostic", "\x1b",
+		"opaque-header-value", "private-digest", "/srv/private", "private-user", "private-password", "private-proxy.test",
+		"private-query", "0123456789abcdef0123456789abcdef01234567", "private-cache", "ghp_samplePrivateToken",
+		"customPrivateCredential", "encodedPrivateCredential",
+	} {
+		require.NotContains(t, log, secret)
+	}
+}
+
+func TestInitialDeepenStderrLogsBoundedTail(t *testing.T) {
+	sink := captureSyncLogs(t)
+	attempt := nativeGitAttempt{phase: "initial-deepen"}
+	stderr := "error: old diagnostic\n" + strings.Repeat("error: "+strings.Repeat("x", 400)+"\n", 12) +
+		"fatal: disk quota exceeded\n"
+	logNativeGitFailure(attempt.bind(context.Background()), "fetch", time.Second, 128, stderr)
+	log := strings.Join(sink.snapshot(), "\n")
+	require.Contains(t, log, "stderr_tail=")
+	require.Contains(t, log, "disk quota exceeded")
+	require.NotContains(t, log, "old diagnostic")
+	require.Less(t, len(log), 1600)
 }
 
 func TestClassifyNativeGitStderr(t *testing.T) {

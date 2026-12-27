@@ -5,18 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
+	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/go-git/go-git/v5/plumbing/transport/server"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/stretchr/testify/require"
@@ -126,6 +130,42 @@ func TestSyncRecoversFromEOFInEachGitPhase(t *testing.T) {
 	}
 }
 
+func TestBranchFetchRetriesHTTPUploadPackEOF(t *testing.T) {
+	ctx := context.Background()
+	upstream, _ := serveAccountGit(t, func(string, *http.Request) int { return 0 })
+	repo, cacheDir := accountGitRepo(t)
+	require.NoError(t, Sync(ctx, repo, false, nil))
+	commitAccountGit(t, upstream, "second version")
+	want, err := upstream.Head()
+	require.NoError(t, err)
+
+	base := http.DefaultTransport
+	posts := 0
+	// Ref discovery and the successful retry use the real local Git server.
+	client.InstallProtocol("https", githttp.NewClient(&http.Client{Transport: accountGitRoundTripFunc(
+		func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+				posts++
+				if posts == 1 {
+					return nil, io.EOF
+				}
+			}
+			return base.RoundTrip(r)
+		},
+	)}))
+	cached, err := git.Open(newGitStorage(cacheDir), newManagedWorktreeFS(cacheDir))
+	require.NoError(t, err)
+
+	// Explicitly disable the resumable fallback to exercise ordinary retry.
+	changed, err := syncBranches(ctx, cached, true, io.Discard, newGitAccounts(ctx, "github.com"), "code", nil)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, 2, posts)
+	got, err := cached.Head()
+	require.NoError(t, err)
+	require.Equal(t, want.Hash(), got.Hash())
+}
+
 func TestSyncEOFExhaustionFailsAndPreservesCompletedClone(t *testing.T) {
 	for _, wiki := range []bool{false, true} {
 		for index, phase := range []string{"clone", "references", "fetch"} {
@@ -206,16 +246,36 @@ func TestRetryGitEOFDoesNotRetryTerminalErrors(t *testing.T) {
 		transport.ErrAuthorizationFailed, errManagedIndexRecovery, errCloneCleanup, errManagedWorktreeRecovery, errPackCleanup,
 	} {
 		t.Run(terminal.Error(), func(t *testing.T) {
-			calls := 0
-			failure := errors.Join(io.ErrUnexpectedEOF, terminal)
-			err := retryGitEOF(context.Background(), "pull", func() error {
-				calls++
-				return failure
-			})
-			require.ErrorIs(t, err, terminal)
-			require.Equal(t, 1, calls)
+			wrapHTTP := func(err error) error {
+				return plumbing.NewUnexpectedError(&url.Error{Op: "Post", URL: "https://example.test/pack", Err: err})
+			}
+			for _, failure := range []error{
+				errors.Join(io.ErrUnexpectedEOF, terminal),
+				errors.Join(wrapHTTP(io.ErrUnexpectedEOF), terminal),
+				wrapHTTP(errors.Join(io.ErrUnexpectedEOF, terminal)),
+			} {
+				calls := 0
+				err := retryGitEOF(context.Background(), "pull", func() error {
+					calls++
+					return failure
+				})
+				require.Equal(t, failure, err)
+				require.Equal(t, 1, calls)
+			}
 		})
 	}
+}
+
+func TestRetryGitEOFDoesNotRetryHTTPErrorThatOnlyMentionsEOF(t *testing.T) {
+	failure := plumbing.NewUnexpectedError(&url.Error{Op: "Post", URL: "https://example.test/pack",
+		Err: errors.New("certificate rejected: EOF")})
+	calls := 0
+	err := retryGitEOF(context.Background(), "fetch", func() error {
+		calls++
+		return failure
+	})
+	require.Same(t, failure, err)
+	require.Equal(t, 1, calls)
 }
 
 func TestRetryGitEOFCancellationStopsRetries(t *testing.T) {
