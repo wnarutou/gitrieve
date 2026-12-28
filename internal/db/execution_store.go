@@ -262,8 +262,8 @@ const repositoryLatestRunColumns = `
 	       ) AS last_success`
 
 const repositoryLatestRunJoin = `
-	JOIN executions AS latest ON latest.id = (
-		SELECT recent.id
+	JOIN executions AS latest ON latest.rowid = (
+		SELECT recent.rowid
 		FROM executions AS recent INDEXED BY idx_executions_repo_start
 		WHERE recent.repo_key = keys.repo_key
 		ORDER BY recent.start_time DESC, recent.id DESC

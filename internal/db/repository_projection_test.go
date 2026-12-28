@@ -81,6 +81,11 @@ func TestRepositoryProjectionParityAcrossWrites(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO executions(id,job_name,repo_key,start_time,end_time,status,error_message) VALUES ('a','a','host/org/a','2026-01-02 00:00:00','2026-01-03 00:00:00','completed',''),('b','a','host/org/a','2026-01-02 00:00:00',NULL,'pending',NULL),('c','a','host/org/a','2026-01-01 00:00:00','2026-01-04 00:00:00','completed',''),('d','a','host/org/a','2026-01-05 00:00:00',NULL,'legacy-status','historic'),('restore','restore','','2026-01-06 00:00:00',NULL,'running',NULL),('only-active','only','host/org/only','2026-01-07 00:00:00',NULL,'running',NULL),('iso','iso','host/org/iso','2026-01-07T00:00:00Z',NULL,'running',NULL)`,
 		`DELETE FROM executions WHERE id='d'`,
+		`INSERT INTO executions(id,job_name,repo_key,start_time,status) VALUES('z','a','host/org/a','2026-01-02 00:00:00','running')`,
+		`UPDATE executions SET start_time='2026-01-01 00:00:00' WHERE id='z'`,
+		`UPDATE executions SET repo_key='host/org/only' WHERE id='z'`,
+		`UPDATE executions SET start_time='2026-01-08 00:00:00' WHERE id='z'`,
+		`DELETE FROM executions WHERE id='z'`,
 		`UPDATE executions SET status='running' WHERE id='b'`,
 		`UPDATE executions SET status='failed',end_time='2026-01-05 00:00:00',error_message='boom' WHERE id='b'`,
 		`UPDATE executions SET repo_key='host/org/other',status='cancelled' WHERE id='c'`,
@@ -92,6 +97,48 @@ func TestRepositoryProjectionParityAcrossWrites(t *testing.T) {
 		require.NoError(t, err)
 		compareRepositoryProjection(t, d)
 	}
+}
+
+func TestActiveProjectionUpgrade(t *testing.T) {
+	d, err := Initialize(":memory:")
+	require.NoError(t, err)
+	defer d.Close()
+	_, err = d.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,status)
+	 VALUES('a','a','host/org/a','2026-01-01 00:00:00','running');
+	 DROP TABLE repository_active_stats;`)
+	require.NoError(t, err)
+	require.NoError(t, Migrate(d))
+	compareRepositoryProjection(t, d)
+	_, err = d.Exec(`DROP TRIGGER repo_active_delete; DELETE FROM executions WHERE id='a'`)
+	require.NoError(t, err)
+	require.NoError(t, Migrate(d))
+	compareRepositoryProjection(t, d)
+}
+
+func TestRepositoryListQueryPlans(t *testing.T) {
+	d, err := Initialize(":memory:")
+	require.NoError(t, err)
+	defer d.Close()
+	plan := func(query string, args ...any) string {
+		rows, err := d.Query("EXPLAIN QUERY PLAN "+query, args...)
+		require.NoError(t, err)
+		defer rows.Close()
+		var result string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+			result += detail + "\n"
+		}
+		require.NoError(t, rows.Err())
+		return result
+	}
+	keys := `["host/org/a"]`
+	history := plan(`WITH repo_keys(repo_key) AS (`+exactRepositoryKeys+`) `+repositoryLatestStatsSelect, keys)
+	require.Contains(t, history, "SEARCH latest USING INTEGER PRIMARY KEY")
+	projected := plan(`WITH wanted(repo_key) AS (`+exactRepositoryKeys+groupProjectedKeys+`) `+projectedRepositorySelect, keys, `["host/org"]`)
+	require.NotContains(t, projected, "executions")
+	require.NotContains(t, projected, "CORRELATED SCALAR SUBQUERY")
 }
 
 func compareRepositoryProjection(t *testing.T, d *DB) {
@@ -127,6 +174,8 @@ func TestRepositoryProjectionRollbackAndStartupReconciliation(t *testing.T) {
 	require.NoError(t, d.ReconcileInterrupted(ctx, time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)))
 	compareRepositoryProjection(t, d)
 	require.NoError(t, d.ConfigureRepositoryProjection(ctx, "off"))
+	_, err = d.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,status) VALUES('queued','queued','host/org/queued','2026-01-01 02:00:00','pending')`)
+	require.NoError(t, err)
 	_, err = d.Exec(`INSERT INTO executions(id,job_name,repo_key,start_time,status) VALUES('new','new','host/org/a','2026-01-01 03:00:00','failed')`)
 	require.NoError(t, err)
 	var n int

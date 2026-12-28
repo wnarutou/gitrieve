@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"testing"
 	"time"
 
@@ -163,7 +165,14 @@ func TestRepositoryPageFallsBackIfProjectionIsUnavailable(t *testing.T) {
 	require.Equal(t, "detail", first.Repositories[0].LastErrorMessage)
 	_, err = d.Exec(`DROP TABLE repository_terminal_stats`)
 	require.NoError(t, err)
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
 	fallback, err := a.repositoryPage(ctx, filter, 1, 20, time.Now())
 	require.NoError(t, err)
 	require.Equal(t, first, fallback)
+	require.Contains(t, logs.String(), "Repository list timings path=fallback")
+	for _, field := range []string{"catalog", "snapshot_wait", "projection", "selection", "hydrate", "history", "counts"} {
+		require.Contains(t, logs.String(), " "+field+"=")
+	}
 }

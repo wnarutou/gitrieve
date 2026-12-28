@@ -27,6 +27,12 @@ creates all tables and indexes and starts with an empty, ready Repo summary.
    descendants of matching configured organizations or users. No page refresh,
    polling, or manual migration is required to complete the backfill.
 
+On upgrade, a ready or partially backfilled summary gains `repository_active_stats`
+from the active execution index at startup without resetting terminal progress.
+Triggers maintain active counts and the latest active run in the same transaction
+as each execution change. The projected summary reads only the active and
+terminal tables; visible rows may still fetch error details from history.
+
 An optional read-only check, against a readable DB or a consistent snapshot:
 
 ```sql
@@ -47,6 +53,16 @@ state above and look for `Repository summary unavailable` or
 `mode=2` can accompany a per-request fallback if reading the summary fails.
 Record the database and `-wal` file sizes if investigating slow storage;
 do not remove those files or clear history to diagnose the request.
+
+Look for `Repository list timings` when page construction takes at least 500 ms,
+fails, or falls back after a projection error. `path` distinguishes snapshot
+acquisition failure (`snapshot`), projected reads (`projection`), ordinary
+history reads (`history`), and projection errors followed by history (`fallback`).
+Compare `catalog` (configuration and search scope), `snapshot_wait` (opening the
+read transaction), `projection` (readiness and summary), `selection` (matching,
+sorting and pagination), `hydrate` (visible row details), `history` (historical
+lookup), and `counts` (historical page counts). `total` excludes JSON encoding
+and network transfer.
 
 ## Roll back
 

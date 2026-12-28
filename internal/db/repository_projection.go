@@ -16,6 +16,14 @@ CREATE TABLE IF NOT EXISTS repository_projection_state (
  ready INTEGER NOT NULL,
  mode INTEGER NOT NULL DEFAULT 2
 );
+CREATE TABLE IF NOT EXISTS repository_active_stats (
+ repo_key TEXT PRIMARY KEY,
+ active_count INTEGER NOT NULL,
+ latest_id TEXT NOT NULL,
+ latest_status TEXT NOT NULL,
+ latest_start DATETIME NOT NULL,
+ latest_end DATETIME
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS repository_terminal_stats (
  repo_key TEXT PRIMARY KEY,
  latest_id TEXT NOT NULL,
@@ -34,6 +42,43 @@ INSERT OR IGNORE INTO repository_projection_state(id,ready)
 const projectionColumns = `repo_key, latest_id, latest_start, latest_end, latest_status, last_success, total_runs, success_runs, failed_runs`
 const terminalPredicate = `status NOT IN ('pending', 'running')`
 const activeRepositoryPredicate = `repo_key <> '' AND status IN ('pending','running')`
+
+// Active keys are maintained independently of the terminal backfill cursor.
+// Only use rowid inside this statement; execution IDs remain the durable keys.
+func refreshActiveStats(key string) string {
+	where := ""
+	filter := " WHERE " + activeRepositoryPredicate
+	if key != "" {
+		where = " WHERE repo_key=" + key
+		filter += " AND repo_key=" + key
+	}
+	return `DELETE FROM repository_active_stats` + where + `;
+ INSERT INTO repository_active_stats(repo_key,active_count,latest_id,latest_status,latest_start,latest_end)
+ SELECT k.repo_key,k.n,a.id,a.status,a.start_time,a.end_time FROM (
+   SELECT repo_key,COUNT(*) n FROM executions INDEXED BY idx_executions_active_repo_start
+   ` + filter + ` GROUP BY repo_key
+ ) k JOIN executions a ON a.rowid=(
+   SELECT rowid FROM executions INDEXED BY idx_executions_active_repo_start
+   WHERE repo_key=k.repo_key AND ` + activeRepositoryPredicate + `
+   ORDER BY start_time DESC,id DESC LIMIT 1);`
+}
+
+func activeProjectionTriggers() string {
+	const enabled = `EXISTS(SELECT 1 FROM repository_projection_state WHERE id=1 AND mode<>0)`
+	const oldActive = `OLD.repo_key<>'' AND OLD.status IN ('pending','running')`
+	const newActive = `NEW.repo_key<>'' AND NEW.status IN ('pending','running')`
+	oldKey, newKey := refreshActiveStats("OLD.repo_key"), refreshActiveStats("NEW.repo_key")
+	// A same-key active-to-active update is already covered by the old key.
+	return `CREATE TRIGGER IF NOT EXISTS repo_active_insert AFTER INSERT ON executions
+ WHEN ` + newActive + ` AND ` + enabled + ` BEGIN ` + newKey + ` END;
+ CREATE TRIGGER IF NOT EXISTS repo_active_delete AFTER DELETE ON executions
+ WHEN ` + oldActive + ` AND ` + enabled + ` BEGIN ` + oldKey + ` END;
+ CREATE TRIGGER IF NOT EXISTS repo_active_update_old AFTER UPDATE OF id,repo_key,start_time,end_time,status ON executions
+ WHEN ` + oldActive + ` AND ` + enabled + ` BEGIN ` + oldKey + ` END;
+ CREATE TRIGGER IF NOT EXISTS repo_active_update_new AFTER UPDATE OF id,repo_key,start_time,end_time,status ON executions
+ WHEN ` + newActive + ` AND (OLD.repo_key<>NEW.repo_key OR OLD.status NOT IN ('pending','running'))
+ AND ` + enabled + ` BEGIN ` + newKey + ` END;`
+}
 
 // Compute one key from canonical history. The normal completion path uses a
 // delta; only backfill and edits to existing terminal rows need this query.
@@ -100,11 +145,17 @@ func installListReadSchema(d *DB) error {
 	 (type='trigger' AND name IN ('repo_terminal_insert','repo_terminal_delete','repo_terminal_update_old','repo_terminal_update_new'))`).Scan(&objects); err != nil {
 		return err
 	}
+	var activeObjects int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE
+	 (type='table' AND name='repository_active_stats') OR
+	 (type='trigger' AND name IN ('repo_active_insert','repo_active_delete','repo_active_update_old','repo_active_update_new'))`).Scan(&activeObjects); err != nil {
+		return err
+	}
 	// CREATE INDEX is indivisible. Build new indexes before the scheduler starts.
 	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_executions_start ON executions(start_time DESC);` +
 		`CREATE INDEX IF NOT EXISTS idx_executions_status_start ON executions(status, start_time DESC);` +
 		`CREATE INDEX IF NOT EXISTS idx_executions_active_repo_start ON executions(repo_key, start_time DESC, id DESC) WHERE ` + activeRepositoryPredicate + `;` +
-		repositoryProjectionSchema + repositoryProjectionTriggers()); err != nil {
+		repositoryProjectionSchema + repositoryProjectionTriggers() + activeProjectionTriggers()); err != nil {
 		return err
 	}
 	if err := installJobCountSchema(tx); err != nil {
@@ -114,6 +165,19 @@ func installListReadSchema(d *DB) error {
 		if _, err := tx.Exec(`UPDATE repository_projection_state SET cursor='',
 		 ready=NOT EXISTS(SELECT 1 FROM executions WHERE repo_key > '') WHERE id=1`); err != nil {
 			return err
+		}
+	}
+	// Upgrade a ready or partially backfilled database without resetting its
+	// terminal cursor. A fresh backfill rebuilds active keys in its first batch.
+	if activeObjects != 5 {
+		var rebuild bool
+		if err := tx.QueryRow(`SELECT mode<>0 AND (ready=1 OR cursor<>'') FROM repository_projection_state WHERE id=1`).Scan(&rebuild); err != nil {
+			return err
+		}
+		if rebuild {
+			if _, err := tx.Exec(refreshActiveStats("")); err != nil {
+				return fmt.Errorf("install active repository stats: %w", err)
+			}
 		}
 	}
 	return tx.Commit()
@@ -182,7 +246,7 @@ func (d *DB) advanceRepositoryProjection(ctx context.Context, batch int) (bool, 
 	}
 	// Off invalidates old rows. Clear them before restarting at the beginning.
 	if cursor == "" {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM repository_terminal_stats`); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM repository_terminal_stats;`+refreshActiveStats("")); err != nil {
 			return false, err
 		}
 	}
@@ -237,35 +301,27 @@ type RepositoryRunScope struct {
 }
 
 const allProjectedKeys = `SELECT repo_key FROM repository_terminal_stats
- UNION SELECT repo_key FROM executions INDEXED BY idx_executions_active_repo_start WHERE ` + activeRepositoryPredicate
+ UNION SELECT repo_key FROM repository_active_stats`
 const exactRepositoryKeys = `SELECT value FROM json_each(?1) WHERE value <> ''`
 const groupProjectedKeys = `
  UNION SELECT t.repo_key FROM json_each(?2) AS g CROSS JOIN repository_terminal_stats AS t
   WHERE t.repo_key >= g.value || '/' AND t.repo_key < g.value || '0'
- UNION SELECT executions.repo_key FROM json_each(?2) AS g
-  CROSS JOIN executions INDEXED BY idx_executions_active_repo_start
-  WHERE ` + activeRepositoryPredicate + `
-    AND repo_key >= g.value || '/' AND repo_key < g.value || '0'`
+ UNION SELECT a.repo_key FROM json_each(?2) AS g CROSS JOIN repository_active_stats AS a
+  WHERE a.repo_key >= g.value || '/' AND a.repo_key < g.value || '0'`
 
-// For each requested key, seek directly to the summary and the latest active
-// run, using the historical raw SQLite timestamp/ID ordering. Active counts
-// visit only the partial index. Read timestamps directly from DATETIME
-// columns so SQLite's driver also decodes legacy timestamp strings.
+// Compare raw timestamps and IDs in SQLite, but read DATETIME columns directly
+// so the driver still decodes legacy timestamp strings. Count even older active runs.
+const activeIsLatest = `a.repo_key IS NOT NULL AND (t.repo_key IS NULL OR (a.latest_start,a.latest_id) > (t.latest_start,t.latest_id))`
 const projectedRepositorySelect = `
-SELECT k.repo_key, COALESCE(a.id,t.latest_id), COALESCE(a.status,t.latest_status),
- t.latest_start,t.latest_end,a.start_time,a.end_time,a.id IS NOT NULL,t.last_success,
- COALESCE(t.total_runs,0) + (
-  SELECT COUNT(*) FROM executions INDEXED BY idx_executions_active_repo_start
-  WHERE repo_key=k.repo_key AND ` + activeRepositoryPredicate + `),
+SELECT k.repo_key, CASE WHEN ` + activeIsLatest + ` THEN a.latest_id ELSE t.latest_id END,
+ CASE WHEN ` + activeIsLatest + ` THEN a.latest_status ELSE t.latest_status END,
+ t.latest_start,t.latest_end,a.latest_start,a.latest_end,` + activeIsLatest + `,t.last_success,
+ COALESCE(t.total_runs,0) + COALESCE(a.active_count,0),
  COALESCE(t.success_runs,0),COALESCE(t.failed_runs,0)
 FROM wanted AS k
 LEFT JOIN repository_terminal_stats AS t ON t.repo_key=k.repo_key
-LEFT JOIN executions AS a ON a.id=(
- SELECT id FROM executions INDEXED BY idx_executions_active_repo_start
- WHERE repo_key=k.repo_key AND ` + activeRepositoryPredicate + `
- ORDER BY start_time DESC,id DESC LIMIT 1
-) AND (t.repo_key IS NULL OR (a.start_time,a.id) > (t.latest_start,t.latest_id))
-WHERE t.repo_key IS NOT NULL OR a.id IS NOT NULL`
+LEFT JOIN repository_active_stats AS a ON a.repo_key=k.repo_key
+WHERE t.repo_key IS NOT NULL OR a.repo_key IS NOT NULL`
 
 // Projected returns fast=false when the history fallback is required. The
 // readiness check and the facts share a read snapshot.

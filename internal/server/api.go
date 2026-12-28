@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -860,12 +861,20 @@ func (a *API) GetRepositories(c *gin.Context) {
 }
 
 func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter, page, limit int, now time.Time) (ListRepositoriesResponse, error) {
+	started := time.Now()
 	catalog := a.repositoryCatalogSnapshot()
 	needle := strings.ToLower(filter.Search)
 	scope := catalog.runScope(needle)
+	catalogTime := time.Since(started)
+	var wait, projection, selection, hydrate, history, counts time.Duration
+	path := "snapshot"
 	result := ListRepositoriesResponse{Page: page, Limit: limit}
+	snapshotStart := time.Now()
 	err := a.db.ReadRepositoryRuns(ctx, func(reader *db.RepositoryRunReader) error {
+		wait = time.Since(snapshotStart)
 		selectPage := func(stats map[string]db.RepositoryRunStats, projected bool) {
+			start := time.Now()
+			defer func() { selection += time.Since(start) }()
 			attention := projected && filter.Sort == "attention"
 			matched := catalog.match(stats, needle, now, attention)
 			result.Summary = summarizeRepositorySnapshot(matched)
@@ -885,10 +894,15 @@ func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter,
 				result.Repositories = filtered[start:min(start+limit, len(filtered))]
 			}
 		}
+		path = "projection"
+		stage := time.Now()
 		stats, projected, projectionErr := reader.Projected(ctx, &scope)
+		projection = time.Since(stage)
 		if projected && projectionErr == nil {
 			selectPage(stats, true)
+			stage = time.Now()
 			projectionErr = hydrateProjectedRepositoryPage(ctx, reader, result.Repositories)
+			hydrate = time.Since(stage)
 			if projectionErr == nil {
 				return nil
 			}
@@ -897,13 +911,20 @@ func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter,
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			path = "fallback"
 			ui.Errorf("Repository summary unavailable; falling back to execution history: %s", projectionErr)
+		} else {
+			path = "history"
 		}
+		stage = time.Now()
 		stats, err := reader.LatestFor(ctx, scope)
+		history = time.Since(stage)
 		if err != nil {
 			return errors.Join(projectionErr, err)
 		}
 		selectPage(stats, false)
+		stage = time.Now()
+		defer func() { counts = time.Since(stage) }()
 		for i := range result.Repositories {
 			repo := &result.Repositories[i]
 			if repo.LastAttemptTime == nil {
@@ -918,6 +939,13 @@ func (a *API) repositoryPage(ctx context.Context, filter RepositoryHealthFilter,
 		}
 		return nil
 	})
+	if path == "snapshot" {
+		wait = time.Since(snapshotStart)
+	}
+	if elapsed := time.Since(started); elapsed >= 500*time.Millisecond || err != nil || path == "fallback" {
+		log.Printf("Repository list timings path=%s page=%d limit=%d keys=%d groups=%d matched=%d total=%s catalog=%s snapshot_wait=%s projection=%s selection=%s hydrate=%s history=%s counts=%s failed=%t canceled=%t",
+			path, page, limit, len(scope.Keys), len(scope.Groups), result.Total, elapsed, catalogTime, wait, projection, selection, hydrate, history, counts, err != nil, ctx.Err() != nil)
+	}
 	return result, err
 }
 
