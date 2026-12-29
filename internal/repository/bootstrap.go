@@ -72,19 +72,58 @@ func nativeBootstrapHistoryRunner(accounts *gitAccounts, run func(context.Contex
 	return func(ctx context.Context, dir string, depth int, args func(int) []string) (int, bool, error) {
 		interrupted := false
 		number := 0
+		// Sync holds code.lock for this private, unpublished staging
+		// repository. Recovery assumes nobody runs Git here outside Sync;
+		// a Git lock file itself does not identify a live owner.
+		path := filepath.Join(dir, ".git", "shallow.lock")
+		var existing os.FileInfo
+		attempt := nativeGitAttemptFor(ctx)
+		if attempt.phase == "initial-seed" || attempt.phase == "initial-deepen" {
+			existing = snapshotBootstrapShallowLock(path)
+		}
 		err := accounts.do(ctx, func(auth transport.AuthMethod) error {
-			return retryGitEOF(ctx, "initial clone batch", func() error {
-				number++
-				attempt := nativeGitAttemptFor(ctx)
+			fetch := func() error {
 				attempt.depth = depth
-				attempt.number = number
-				_, err := run(attempt.bind(ctx), dir, auth, args(depth)...)
+				invoke := func() error {
+					number++
+					attempt.number = number
+					_, err := run(attempt.bind(ctx), dir, auth, args(depth)...)
+					return err
+				}
+				err := invoke()
+				if ctx.Err() == nil && existing != nil && errors.Is(err, errBootstrapShallowLock) &&
+					unchangedBootstrapShallowLock(existing, snapshotBootstrapShallowLock(path)) && ctx.Err() == nil {
+					existing = nil // Never remove another lock during this batch.
+					if removeErr := os.Remove(path); removeErr != nil {
+						return fmt.Errorf("could not remove initial clone staging shallow.lock: %w", err)
+					}
+					ui.Printf("Git initial clone: removed leftover shallow.lock; retrying at depth %d", depth)
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					err = invoke()
+				}
 				if retryableGitEOF(err) {
 					depth = max(1, depth/2)
 					interrupted = true
 				}
 				return err
-			})
+			}
+			err := retryGitEOF(ctx, "initial clone batch", fetch)
+			// The usual retry budget can expire before halving reaches 1.
+			// Give the seed one final minimum-depth attempt, not a new retry loop.
+			if attempt.phase == "initial-seed" && attempt.depth > 1 && retryableGitEOF(err) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				depth = 1
+				ui.Printf("Git initial clone: seed EOF retries exhausted; trying depth 1")
+				err = fetch()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+			}
+			return err
 		})
 		return depth, interrupted, err
 	}
@@ -365,6 +404,11 @@ func runBootstrapGit(ctx context.Context, dir string, auth transport.AuthMethod,
 	}
 	if err == nil {
 		return string(out), nil
+	}
+	if phase := nativeGitAttemptFor(ctx).phase; command == "fetch" &&
+		(phase == "initial-seed" || phase == "initial-deepen") &&
+		cmd.ProcessState.ExitCode() == 128 && bootstrapShallowLockCollision(dir, string(stderr)) {
+		return "", fmt.Errorf("%w: %w", errBootstrapShallowLock, err)
 	}
 	msg := strings.ToLower(string(stderr))
 	switch {

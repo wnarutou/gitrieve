@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -17,6 +18,86 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBootstrapShallowLockCollision(t *testing.T) {
+	dir := t.TempDir()
+	diagnostic := func(path string) string {
+		return "fatal: Unable to create '" + path + "': File exists.\r\n"
+	}
+	require.True(t, bootstrapShallowLockCollision(dir, diagnostic(filepath.ToSlash(filepath.Join(dir, ".git", "shallow.lock")))))
+	require.True(t, bootstrapShallowLockCollision(dir, diagnostic(".git/shallow.lock")))
+	require.False(t, bootstrapShallowLockCollision(dir, diagnostic(".git/index.lock")))
+	require.False(t, bootstrapShallowLockCollision(dir, diagnostic(filepath.Join(t.TempDir(), ".git", "shallow.lock"))))
+	require.False(t, bootstrapShallowLockCollision(dir, "remote: "+diagnostic(".git/shallow.lock")))
+	require.False(t, bootstrapShallowLockCollision(dir, "fatal: Unable to create '.git/shallow.lock': Permission denied."))
+}
+
+func TestNativeBootstrapHistoryRunnerPreservesUnverifiedLock(t *testing.T) {
+	for _, name := range []string{"created during fetch", "replaced during fetch", "canceled", "unrelated error", "directory", "retry collides again"} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "code-bootstrap")
+			gitDir := filepath.Join(dir, ".git")
+			require.NoError(t, os.MkdirAll(gitDir, 0700))
+			path := filepath.Join(gitDir, "shallow.lock")
+			writeLock := func() { require.NoError(t, os.WriteFile(path, nil, 0600)) }
+			switch name {
+			case "created during fetch":
+			case "directory":
+				require.NoError(t, os.Mkdir(path, 0700))
+			default:
+				writeLock()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			otherErr := errors.New("other Git error")
+			run := nativeBootstrapHistoryRunner(&gitAccounts{tokens: []string{""}},
+				func(context.Context, string, transport.AuthMethod, ...string) (string, error) {
+					calls++
+					switch name {
+					case "created during fetch":
+						writeLock()
+					case "replaced during fetch":
+						require.NoError(t, os.Rename(path, path+".old"))
+						writeLock()
+					case "canceled":
+						cancel()
+					case "unrelated error":
+						return "", otherErr
+					case "retry collides again":
+						if calls == 2 {
+							require.NoFileExists(t, path)
+							writeLock()
+						}
+					}
+					return "", errBootstrapShallowLock
+				})
+			attempt := nativeGitAttempt{phase: "initial-deepen"}
+			_, interrupted, err := run(attempt.bind(ctx), dir, 50, func(int) []string {
+				return []string{"fetch", "--deepen=50"}
+			})
+			require.False(t, interrupted)
+			switch name {
+			case "canceled":
+				require.ErrorIs(t, err, context.Canceled)
+			case "unrelated error":
+				require.ErrorIs(t, err, otherErr)
+			default:
+				require.ErrorIs(t, err, errBootstrapShallowLock)
+			}
+			if name == "directory" {
+				require.DirExists(t, path)
+			} else {
+				require.FileExists(t, path)
+			}
+			if name == "retry collides again" {
+				require.Equal(t, 2, calls)
+			} else {
+				require.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
 func TestNativeBootstrapHistoryRunnerAdaptsDepth(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
@@ -28,7 +109,13 @@ func TestNativeBootstrapHistoryRunnerAdaptsDepth(t *testing.T) {
 		interrupted bool
 		flags       []string
 	}{
-		{"seed reaches last retry", "--depth=", 50, io.ErrUnexpectedEOF, nil, 6, true,
+		{"seed succeeds on last ordinary retry", "--depth=", 50, io.ErrUnexpectedEOF, nil, 6, true,
+			[]string{"--depth=50", "--depth=25", "--depth=12", "--depth=6"}},
+		{"seed succeeds at fallback depth", "--depth=", 50, io.ErrUnexpectedEOF, nil, 1, true,
+			[]string{"--depth=50", "--depth=25", "--depth=12", "--depth=6", "--depth=1"}},
+		{"seed fallback EOF stops", "--depth=", 50, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF, 1, true,
+			[]string{"--depth=50", "--depth=25", "--depth=12", "--depth=6", "--depth=1"}},
+		{"seed last ordinary retry fails without EOF", "--depth=", 50, io.ErrUnexpectedEOF, transport.ErrAuthorizationFailed, 6, true,
 			[]string{"--depth=50", "--depth=25", "--depth=12", "--depth=6"}},
 		{"minimum depth and exhaustion", "--depth=", 2, io.EOF, io.EOF, 1, true,
 			[]string{"--depth=2", "--depth=1", "--depth=1", "--depth=1"}},
@@ -36,19 +123,28 @@ func TestNativeBootstrapHistoryRunnerAdaptsDepth(t *testing.T) {
 			[]string{"--depth=50"}},
 		{"deepening recovers", "--deepen=", 50, io.ErrUnexpectedEOF, nil, 25, true,
 			[]string{"--deepen=50", "--deepen=25"}},
+		{"deepening keeps its retry budget", "--deepen=", 50, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF, 6, true,
+			[]string{"--deepen=50", "--deepen=25", "--deepen=12", "--deepen=6"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			var flags []string
 			run := nativeBootstrapHistoryRunner(&gitAccounts{tokens: []string{""}},
-				func(_ context.Context, _ string, _ transport.AuthMethod, args ...string) (string, error) {
+				func(ctx context.Context, _ string, _ transport.AuthMethod, args ...string) (string, error) {
 					flags = append(flags, args[1])
+					attempt := nativeGitAttemptFor(ctx)
+					require.Equal(t, len(flags), attempt.number)
+					require.Equal(t, args[1], tt.option+strconv.Itoa(attempt.depth))
 					if len(flags) == len(tt.flags) {
 						return "", tt.wantErr
 					}
 					return "", tt.failure
 				})
-			depth, interrupted, err := run(context.Background(), t.TempDir(), tt.depth, func(depth int) []string {
+			attempt := nativeGitAttempt{phase: "initial-seed"}
+			if tt.option == "--deepen=" {
+				attempt.phase = "initial-deepen"
+			}
+			depth, interrupted, err := run(attempt.bind(context.Background()), t.TempDir(), tt.depth, func(depth int) []string {
 				return []string{"fetch", tt.option + strconv.Itoa(depth)}
 			})
 			require.ErrorIs(t, err, tt.wantErr)
@@ -136,10 +232,14 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 							require.NoError(t, err)
 							return "", transport.ErrAuthorizationFailed
 						}
-					} else if len(deepenings) == 11 {
+					} else if len(deepenings) == 11 || len(deepenings) == 12 {
 						data, err := os.ReadFile(filepath.Join(stage, ".git", "shallow"))
 						require.NoError(t, err)
 						require.Equal(t, checkpoint, data)
+						if len(deepenings) == 12 {
+							require.NoFileExists(t, filepath.Join(stage, ".git", "shallow.lock"))
+							require.Equal(t, 2, attempt.number)
+						}
 					}
 				}
 			}
@@ -183,7 +283,14 @@ func TestBatchedCloneResumesLastSuccessfulBatch(t *testing.T) {
 
 	fail = false
 	failObjects = true
+	// A killed Git process can leave its uncommitted lock behind.
+	require.NoError(t, os.WriteFile(filepath.Join(stage, ".git", "shallow.lock"), seed, 0600))
+	otherLock := filepath.Join(stage, ".git", "index.lock")
+	require.NoError(t, os.WriteFile(otherLock, []byte("unrelated"), 0600))
 	require.ErrorIs(t, batchedClone(ctx, target, remote, batch, run, fetchHistory), io.ErrUnexpectedEOF)
+	require.Equal(t, []string{"--deepen=1", "--deepen=1"}, deepenings[firstRunAttempts:firstRunAttempts+2])
+	require.FileExists(t, otherLock)
+	require.NoError(t, os.Remove(otherLock))
 	require.NoDirExists(t, target, "complete history alone must not publish a cache with missing files")
 	require.Greater(t, len(deepenings), firstRunAttempts)
 	require.Equal(t, "--deepen=1", deepenings[firstRunAttempts], "restart at the saved seed depth")

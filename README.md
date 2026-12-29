@@ -115,6 +115,8 @@ code caches and Wiki sync do not use `cloneBatchSize`. Successful batches are ke
 repository's `code-bootstrap` directory and reused on the next sync. The first
 fetch and subsequent history fetches omit file contents. On EOF, each retry
 halves the fetch depth (rounded down, minimum 1), with up to three retries.
+If the seed still fails with EOF and has not tried depth 1, it makes one final
+attempt at depth 1.
 History fetches start at the successful seed depth, including on resume, and
 double after two consecutive successful history batches, up to `cloneBatchSize`.
 An EOF resets the streak. Missing objects are
