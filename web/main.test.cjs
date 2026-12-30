@@ -186,6 +186,41 @@ test('config editor submits only changed settings and opted-in bulk fields', () 
     assert.match(vm.runInContext("configControl(configServerFields[0], server.host)", context), /&lt;host&gt;/);
 });
 
+test('config settings preview lists changed entries and escapes displayed values', () => {
+    const { context } = maintenanceHarness([]);
+    const change = (field, existing, imported) => ({ field, existing, imported });
+    context.preview = {
+        repositories: [
+            { index: 1, type: 'repo', name: '<project>', changes: [change('allBranches', false, true)] },
+            { index: 2, type: 'user', name: 'alice', changes: [change('downloadWiki', true, false)] },
+            { index: 3, type: 'org', name: 'team', changes: [change('cron', '', '@daily')] },
+        ],
+        storages: {
+            added: [{ name: 'archive' }],
+            deleted: [{ name: 'old' }],
+            modified: [{ name: 'backup', changes: [change('path', './old', './<new>')] }],
+        },
+        globals: [change('githubToken', '', '***')],
+        server: [change('port', '8080', '8087')],
+        warnings: ['<restart>'],
+    };
+    const html = vm.runInContext('configSettingsPreviewHTML(preview)', context);
+    assert.match(html, /仓库：&lt;project&gt;/);
+    assert.match(html, /用户：alice/);
+    assert.match(html, /组织：team/);
+    assert.match(html, /默认分支 → 全部分支/);
+    assert.match(html, /开启 → 关闭/);
+    assert.match(html, /（空） → @daily/);
+    assert.match(html, /新增：archive/);
+    assert.match(html, /删除：old/);
+    assert.match(html, /修改：backup.*\.\/old → \.\/&lt;new&gt;/);
+    assert.match(html, /全局配置.*令牌不显示/);
+    assert.match(html, /Server 配置.*8080 → 8087/);
+    assert.match(html, /&lt;restart&gt;/);
+    assert.doesNotMatch(html, /<project>|<restart>/);
+    assert.equal(vm.runInContext('configSettingsPreviewHTML({})', context), '');
+});
+
 test('maintenance readiness waits for drain and never reloads repositories', async () => {
     const h = maintenanceHarness([
         {enabled:true, ready:false, running:2, pending:1, preparing:1},

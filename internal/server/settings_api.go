@@ -48,6 +48,23 @@ func (p repositorySettingsPatch) apply(repo *typedef.Repository) {
 type settingsPatch struct {
 	Settings     json.RawMessage         `json:"settings"`
 	Repositories repositorySettingsPatch `json:"repositories"`
+	Revision     *uint64                 `json:"revision"`
+}
+
+type settingsEntryChange struct {
+	Index   int           `json:"index"`
+	Name    string        `json:"name"`
+	Type    string        `json:"type"`
+	Changes []FieldChange `json:"changes"`
+}
+
+type settingsPreview struct {
+	Revision     uint64                `json:"revision"`
+	Repositories []settingsEntryChange `json:"repositories"`
+	Storages     StorageDiff           `json:"storages"`
+	Globals      []FieldChange         `json:"globals"`
+	Server       []FieldChange         `json:"server"`
+	Warnings     []string              `json:"warnings"`
 }
 
 func decodeSettingsJSON(r io.Reader, target any) bool {
@@ -79,6 +96,16 @@ func (a *API) GetSettings(c *gin.Context) {
 // SaveSettings overlays only fields supplied by the editor. The settings object
 // cannot edit repository identities; the separate patch applies to every entry.
 func (a *API) SaveSettings(c *gin.Context) {
+	a.editSettings(c, false)
+}
+
+// PreviewSettings validates the same patch as SaveSettings without publishing
+// or writing anything. The revision guards the subsequent confirmation.
+func (a *API) PreviewSettings(c *gin.Context) {
+	a.editSettings(c, true)
+}
+
+func (a *API) editSettings(c *gin.Context, previewOnly bool) {
 	var patch settingsPatch
 	if !decodeSettingsJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), &patch) {
 		c.JSON(http.StatusBadRequest, Response{Code: 400, Message: "配置请求格式错误或包含未知字段"})
@@ -87,6 +114,10 @@ func (a *API) SaveSettings(c *gin.Context) {
 
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
+	if patch.Revision != nil && *patch.Revision != a.configRevision {
+		c.JSON(http.StatusConflict, Response{Code: 409, Message: "配置在预览后已变更，请重新预览并确认。"})
+		return
+	}
 	current := a.config
 	server := config.GetServerSection()
 	doc := config.NewExportDocument(config.Clone(current), server)
@@ -107,13 +138,18 @@ func (a *API) SaveSettings(c *gin.Context) {
 		}
 	}
 
-	updated := 0
+	var repositoryChanges []settingsEntryChange
 	for i := range doc.Repository {
 		repo := &doc.Repository[i]
 		before := *repo
 		patch.Repositories.apply(repo)
-		if len(repoFieldChanges(before, *repo)) > 0 {
-			updated++
+		if stringSetEq(before.Storage, repo.Storage) && stringSetEq(repo.Storage, before.Storage) {
+			repo.Storage = before.Storage
+		}
+		if changes := repoFieldChanges(before, *repo); len(changes) > 0 {
+			repositoryChanges = append(repositoryChanges, settingsEntryChange{
+				Index: i + 1, Name: repo.Name, Type: repo.GetType(), Changes: changes,
+			})
 		}
 	}
 
@@ -121,16 +157,28 @@ func (a *API) SaveSettings(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, Response{Code: 400, Message: "配置校验失败", Data: ImportErrorData{Errors: errs}})
 		return
 	}
-	published, err := config.PersistAndPublishSettings(doc.RuntimeConfig(), doc.Server, a.installPublishedConfig)
+	next := doc.RuntimeConfig()
+	warnings := buildWarnings(diffServer(server, doc.Server))
+	if previewOnly {
+		effective := config.NewExportDocument(next, doc.Server)
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, Response{Code: 200, Data: settingsPreview{
+			Revision: a.configRevision, Repositories: repositoryChanges,
+			Storages: diffStorages(current.Storage, next.Storage),
+			Globals:  diffGlobals(current, &effective), Server: diffServer(server, doc.Server),
+			Warnings: warnings,
+		}})
+		return
+	}
+	published, err := config.PersistAndPublishSettings(next, doc.Server, a.installPublishedConfig)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, Response{Code: 500, Message: "配置未保存，运行配置未更改: " + err.Error()})
 		return
 	}
-	warnings := buildWarnings(diffServer(server, doc.Server))
 	if warning := a.refreshSchedules(published); warning != "" {
 		warnings = append(warnings, warning)
 	}
-	c.JSON(http.StatusOK, Response{Code: 200, Data: gin.H{"repositoriesUpdated": updated, "warnings": warnings}})
+	c.JSON(http.StatusOK, Response{Code: 200, Data: gin.H{"repositoriesUpdated": len(repositoryChanges), "warnings": warnings}})
 }
 
 func validateSettings(doc config.ExportConfig) []string {

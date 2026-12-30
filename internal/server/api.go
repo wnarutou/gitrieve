@@ -28,6 +28,7 @@ import (
 type API struct {
 	configMu            sync.RWMutex
 	config              *config.Config
+	configRevision      uint64
 	catalog             *repositoryCatalog
 	db                  *db.DB
 	executor            *executor.Executor
@@ -98,6 +99,7 @@ func (a *API) installPublishedConfig(published *config.Config) {
 		a.executor.RefreshConfig(published)
 	}
 	a.config = config.Clone(published)
+	a.configRevision++
 	a.catalog = newRepositoryCatalog(a.config)
 	if a.afterRuntimePublishForTest != nil {
 		a.afterRuntimePublishForTest()

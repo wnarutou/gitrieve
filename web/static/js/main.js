@@ -1222,6 +1222,43 @@ function collectConfigSettings(form, original) {
     return { settings, repositories };
 }
 
+function configPreviewChanges(changes, fields) {
+    const labels = new Map(fields.map(([key, label, type]) => [key, [label, type]]));
+    return (changes || []).map(({ field, existing, imported }) => {
+        const [label, type] = labels.get(field) || [field];
+        const value = v => {
+            if (v == null || v === '') return '（空）';
+            if (type === 'branch') return v ? '全部分支' : '默认分支';
+            if (typeof v === 'boolean') return v ? '开启' : '关闭';
+            if (field === 'githubAccounts') return v.map(account => account.name).join('、') || '（空）';
+            return fmt(v);
+        };
+        const masked = field === 'githubAccounts' || field === 'githubToken' || field === 'authToken';
+        return `<div><strong>${esc(label)}</strong>：${esc(value(existing))} → ${esc(value(imported))}${masked ? '（令牌不显示）' : ''}</div>`;
+    }).join('');
+}
+
+function configSettingsPreviewHTML(preview) {
+    const entries = preview.repositories || [];
+    const types = { repo: '仓库', user: '用户', org: '组织' };
+    const storage = preview.storages || {};
+    const storages = [
+        ...(storage.added || []).map(item => `<div>新增：${esc(item.name)}</div>`),
+        ...(storage.deleted || []).map(item => `<div>删除：${esc(item.name)}</div>`),
+        ...(storage.modified || []).map(item => `<div>修改：${esc(item.name)}${configPreviewChanges(item.changes, [['path', '路径'], ['type', '类型']])}</div>`),
+    ].join('');
+    const globals = configPreviewChanges(preview.globals, [...configGlobalFields, ['githubAccounts', 'GitHub 账号池'], ['githubToken', '全局 GitHub 令牌']]);
+    const server = configPreviewChanges(preview.server, [...configServerFields, ['authToken', 'Server 认证令牌']]);
+    const section = (title, body) => body ? `<h5>${title}</h5>${body}` : '';
+    return (preview.warnings || []).map(w => `<div class="alert warn">${esc(w)}</div>`).join('') +
+        section(`将修改的仓库、用户和组织条目（${entries.length}）`, entries.length ? `<div class="table-wrap"><table class="table">
+            <thead><tr><th>条目</th><th>修改前 → 修改后</th></tr></thead><tbody>
+            ${entries.map(entry => `<tr><td>#${esc(entry.index)} ${esc(types[entry.type] || entry.type)}：${esc(entry.name)}</td>
+                <td>${configPreviewChanges(entry.changes, configRepositoryFields)}</td></tr>`).join('')}
+            </tbody></table></div>` : '') +
+        section('存储后端', storages) + section('全局配置', globals) + section('Server 配置', server);
+}
+
 async function loadConfigEditor(container, feedback = '') {
     try {
         const data = await api('/api/config/settings');
@@ -1254,8 +1291,9 @@ async function loadConfigEditor(container, feedback = '') {
                     ${configServerFields.map(field => configControl(field, current.server[field[0]])).join('')}
                     ${configToken('authToken', 'Server 认证令牌', data.authTokenSet)}
                 </div>
-                <div class="form-actions"><button type="submit" class="btn btn-primary">保存到配置文件</button></div>
+                <div class="form-actions"><button type="submit" class="btn btn-primary">预览改动</button></div>
             </fieldset>
+            <section data-settings-preview class="config-settings-preview" aria-label="保存前确认" hidden></section>
             <div data-settings-status role="status">${feedback}</div>
         </form>`;
         const form = $('#config-settings-form', container);
@@ -1294,27 +1332,66 @@ async function loadConfigEditor(container, feedback = '') {
             if (fields.disabled) return;
             syncStorageOptions();
             const patch = collectConfigSettings(form, current);
-            if (Object.keys(patch.repositories).length) {
-                if (!window.confirm(`将覆盖所有现有仓库、用户和组织条目（当前 ${data.repositoryCount} 个）中勾选的字段。确定保存？`)) return;
-            } else if (!Object.keys(patch.settings).length) {
+            if (!Object.keys(patch.repositories).length && !Object.keys(patch.settings).length) {
                 status.textContent = '没有需要保存的改动。';
                 return;
             }
-            fields.disabled = true;
-            status.textContent = '正在保存…';
-            try {
-                const result = await api('/api/config/settings', { method: 'PATCH', body: JSON.stringify(patch) });
-                if (!container.isConnected) return;
-                $('#config-export').value = '';
-                $('#config-preview').replaceChildren();
-                const saved = `配置已写入磁盘，修改了 ${result.repositoriesUpdated} 个条目。`;
-                const message = `<p>${esc(saved)}</p>` +
-                    (result.warnings || []).map(w => `<div class="alert warn">${esc(w)}</div>`).join('');
-                status.innerHTML = message;
-                await loadConfigEditor(container, message);
-            } catch (e) {
+            const panel = $('[data-settings-preview]', form);
+            const resetPreview = () => {
+                panel.hidden = true;
+                panel.replaceChildren();
                 fields.disabled = false;
-                status.textContent = '保存失败：' + (e.errors?.length ? e.errors.join('；') : e.message);
+            };
+            fields.disabled = true;
+            status.textContent = '正在计算改动…';
+            try {
+                const preview = await api('/api/config/settings/preview', { method: 'POST', body: JSON.stringify(patch) });
+                if (!container.isConnected) return;
+                const html = configSettingsPreviewHTML(preview);
+                if (!html) {
+                    resetPreview();
+                    status.textContent = '没有需要保存的改动。';
+                    return;
+                }
+                panel.innerHTML = `<h4 tabindex="-1">请确认以下改动</h4>
+                    <p class="muted">仅列出值实际发生变化的条目和字段。确认前不会写入配置文件。</p>${html}
+                    <div class="form-actions">
+                        <button type="button" class="btn" data-preview-back>返回编辑</button>
+                        <button type="button" class="btn btn-primary" data-preview-save>确认并保存到配置文件</button>
+                    </div>`;
+                panel.hidden = false;
+                status.textContent = '';
+                $('h4', panel).focus();
+                const back = $('[data-preview-back]', panel);
+                const save = $('[data-preview-save]', panel);
+                back.addEventListener('click', () => {
+                    resetPreview();
+                    $('button[type="submit"]', form).focus();
+                });
+                save.addEventListener('click', async () => {
+                    back.disabled = save.disabled = true;
+                    status.textContent = '正在保存…';
+                    try {
+                        const result = await api('/api/config/settings', {
+                            method: 'PATCH', body: JSON.stringify({ ...patch, revision: preview.revision }),
+                        });
+                        if (!container.isConnected) return;
+                        $('#config-export').value = '';
+                        $('#config-preview').replaceChildren();
+                        const saved = `配置已写入磁盘，修改了 ${result.repositoriesUpdated} 个条目。`;
+                        const message = `<p>${esc(saved)}</p>` +
+                            (result.warnings || []).map(w => `<div class="alert warn">${esc(w)}</div>`).join('');
+                        resetPreview();
+                        status.innerHTML = message;
+                        await loadConfigEditor(container, message);
+                    } catch (e) {
+                        resetPreview();
+                        status.textContent = '保存失败：' + (e.errors?.length ? e.errors.join('；') : e.message);
+                    }
+                });
+            } catch (e) {
+                resetPreview();
+                status.textContent = '预览失败：' + (e.errors?.length ? e.errors.join('；') : e.message);
             }
         });
     } catch (e) {

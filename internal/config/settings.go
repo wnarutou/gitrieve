@@ -3,9 +3,12 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/spf13/viper"
@@ -91,6 +94,10 @@ func PersistAndPublishSettings(cfg *Config, server ServerSection, install func(*
 }
 
 func replaceConfigFile(path string, content []byte) error {
+	return replaceConfigFileWithRename(path, content, os.Rename)
+}
+
+func replaceConfigFileWithRename(path string, content []byte, rename func(string, string) error) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".gitrieve-config-*")
 	if err != nil {
 		return err
@@ -106,5 +113,67 @@ func replaceConfigFile(path string, content []byte) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	if err := rename(file.Name(), path); !errors.Is(err, syscall.EBUSY) {
+		return err
+	}
+
+	// A Docker single-file bind mount pins the inode, so rename cannot
+	// replace it. Keep the inode and restore the original bytes on failure.
+	// Unlike rename, this fallback cannot be atomic across a process crash.
+	return rewriteMountedConfig(path, content)
+}
+
+func rewriteMountedConfig(path string, content []byte) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot rewrite a mounted configuration that is not a regular file")
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("mounted configuration changed while opening it")
+	}
+	original, err := io.ReadAll(file)
+	if err != nil {
+		return err
+	}
+	return rewriteConfigContents(file, original, content)
+}
+
+type configFileWriter interface {
+	WriteAt([]byte, int64) (int, error)
+	Truncate(int64) error
+	Sync() error
+}
+
+func rewriteConfigContents(file configFileWriter, original, content []byte) error {
+	write := func(data []byte) (int, error) {
+		n, err := file.WriteAt(data, 0)
+		if err != nil {
+			return n, err
+		}
+		if err := file.Truncate(int64(len(data))); err != nil {
+			return n, err
+		}
+		return n, file.Sync()
+	}
+	if n, err := write(content); err != nil {
+		if n > 0 || len(content) == 0 {
+			if _, rollbackErr := write(original); rollbackErr != nil {
+				return errors.Join(err, fmt.Errorf("恢复原配置失败，请检查磁盘上的配置文件: %w", rollbackErr))
+			}
+		}
+		return err
+	}
+	return nil
 }

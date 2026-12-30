@@ -51,7 +51,43 @@ extension: {passThrough: preserved}
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "private-")
 
+	before, err := os.ReadFile(config.Path)
+	require.NoError(t, err)
+	code, response = getJSON(t, s, http.MethodPost, editorRoute+"/preview", `{
+		"repositories":{"downloadWiki":false,"depth":3},
+		"settings":{"githubToken":"private-preview-token","server":{"port":"8087"}}
+	}`)
+	require.Equal(t, http.StatusOK, code, "%v", response)
+	preview := response["data"].(map[string]any)
+	require.Equal(t, float64(0), preview["revision"])
+	entries := preview["repositories"].([]any)
+	require.Len(t, entries, 3)
+	for i, name := range []string{"ordinary", "personal", "team"} {
+		require.Equal(t, name, entries[i].(map[string]any)["name"])
+	}
+	require.Equal(t, []any{map[string]any{"field": "depth", "existing": float64(2), "imported": float64(3)}},
+		entries[1].(map[string]any)["changes"])
+	require.Equal(t, []any{map[string]any{"field": "downloadWiki", "existing": true, "imported": false}},
+		entries[2].(map[string]any)["changes"])
+	require.NotEmpty(t, preview["warnings"])
+	encoded, err = json.Marshal(response)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "private-")
+	afterPreview, err := os.ReadFile(config.Path)
+	require.NoError(t, err)
+	require.Equal(t, before, afterPreview)
+	require.Equal(t, original, s.Cfg())
+	require.Empty(t, refresher.configs)
+
+	code, response = getJSON(t, s, http.MethodPost, editorRoute+"/preview", `{"repositories":{"storage":["old"]}}`)
+	require.Equal(t, http.StatusOK, code, "%v", response)
+	unchanged := response["data"].(map[string]any)
+	for _, field := range []string{"repositories", "globals", "server", "warnings"} {
+		require.Empty(t, unchanged[field], field)
+	}
+
 	code, response = getJSON(t, s, http.MethodPatch, editorRoute, `{
+		"revision":0,
 		"repositories":{"cron":"@daily","storage":["new"],"allBranches":true,"depth":0,"useCache":true,
 			"cloneBatchSize":20,"downloadReleases":true,"downloadDiscussion":true,"downloadIssues":true},
 		"settings":{"storage":[{"Name":"new","Type":"file","Path":"./new"}],"githubToken":"",
@@ -60,6 +96,8 @@ extension: {passThrough: preserved}
 			"server":{"host":"127.0.0.1","port":"8087","dbPath":"new.db","logRetentionMonths":4}}
 	}`)
 	require.Equal(t, http.StatusOK, code, "%v", response)
+	staleCode, staleResponse := getJSON(t, s, http.MethodPatch, editorRoute, `{"revision":0,"repositories":{"depth":3}}`)
+	require.Equal(t, http.StatusConflict, staleCode, "%v", staleResponse)
 	data = response["data"].(map[string]any)
 	require.Equal(t, float64(3), data["repositoriesUpdated"])
 	require.NotEmpty(t, data["warnings"])

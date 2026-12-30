@@ -434,6 +434,9 @@ select:focus, input:focus, textarea:focus {
     margin-bottom: 8px;
 }
 .config-settings-row .field { flex: 1 1 160px; }
+.config-settings-preview { margin-top: 16px; }
+.config-settings-preview h5 { margin: 12px 0 6px; }
+.config-settings-preview .table-wrap { max-height: 420px; overflow: auto; }
 
 .checkboxes { display: flex; flex-wrap: wrap; gap: 12px; }
 

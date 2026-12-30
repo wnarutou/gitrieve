@@ -202,6 +202,7 @@ func NewConfigTestServer(cfg *config.Config, testDB *db.DB, refreshers ...Schedu
 	s.router.GET("/api/config/export", api.ExportConfig)
 	s.router.GET("/api/config/settings", api.GetSettings)
 	s.router.PATCH("/api/config/settings", api.SaveSettings)
+	s.router.POST("/api/config/settings/preview", api.PreviewSettings)
 	s.router.POST("/api/config/import/preview", api.PreviewImport)
 	s.router.POST("/api/config/import", api.ApplyImport)
 	s.router.POST("/api/config/reload", api.ReloadConfig)
