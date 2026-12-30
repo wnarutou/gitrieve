@@ -95,12 +95,12 @@ func resolveYAMLNode(node *yaml.Node) *yaml.Node {
 // yaml and mapstructure tags so it can be (de)serialized directly and read via
 // viper's UnmarshalKey.
 type ServerSection struct {
-	Host               string `yaml:"host" mapstructure:"host"`
-	Port               string `yaml:"port" mapstructure:"port"`
-	AuthEnabled        bool   `yaml:"authEnabled" mapstructure:"authEnabled"`
-	AuthToken          string `yaml:"authToken" mapstructure:"authToken"`
-	DbPath             string `yaml:"dbPath" mapstructure:"dbPath"`
-	LogRetentionMonths int    `yaml:"logRetentionMonths" mapstructure:"logRetentionMonths"`
+	Host               string `yaml:"host" json:"host" mapstructure:"host"`
+	Port               string `yaml:"port" json:"port" mapstructure:"port"`
+	AuthEnabled        bool   `yaml:"authEnabled" json:"authEnabled" mapstructure:"authEnabled"`
+	AuthToken          string `yaml:"authToken" json:"authToken" mapstructure:"authToken"`
+	DbPath             string `yaml:"dbPath" json:"dbPath" mapstructure:"dbPath"`
+	LogRetentionMonths int    `yaml:"logRetentionMonths" json:"logRetentionMonths" mapstructure:"logRetentionMonths"`
 }
 
 const DefaultLogRetentionMonths = 2
@@ -138,23 +138,23 @@ func (d *DurationString) UnmarshalYAML(node *yaml.Node) error {
 // ExportConfig is the full config document used for export/import: the Config
 // fields plus the server section (which Config does not model).
 type ExportConfig struct {
-	Repository                  []typedef.Repository   `yaml:"repository"`
-	Storage                     []typedef.MultiStorage `yaml:"storage"`
-	GitHubToken                 string                 `yaml:"githubToken"`
-	GitHubAccounts              []githubapi.Account    `yaml:"githubAccounts"`
-	GitHubAccountConcurrency    uint                   `yaml:"githubAccountConcurrency"`
-	ConcurrencyNum              uint                   `yaml:"cocurrencyNum"`
-	ReleaseSizeLimit            int                    `yaml:"releaseSizeLimit"`
-	ReleaseNumLimit             int                    `yaml:"releaseNumLimit"`
-	RetryMaxCount               int                    `yaml:"retryMaxCount"`
-	RetryBaseDelay              DurationString         `yaml:"retryBaseDelay"`
-	SyncOverdueGrace            DurationString         `yaml:"syncOverdueGrace"`
-	SyncStuckThreshold          DurationString         `yaml:"syncStuckThreshold"`
-	GitHubAPIConcurrency        uint                   `yaml:"githubApiConcurrency"`
-	GitHubMinRequestInterval    DurationString         `yaml:"githubMinRequestInterval"`
-	GitHubLowRemainingThreshold int                    `yaml:"githubLowRemainingThreshold"`
-	GitHubScheduleJitter        DurationString         `yaml:"githubScheduleJitter"`
-	Server                      ServerSection          `yaml:"server"`
+	Repository                  []typedef.Repository   `yaml:"repository" json:"-"`
+	Storage                     []typedef.MultiStorage `yaml:"storage" json:"storage"`
+	GitHubToken                 string                 `yaml:"githubToken" json:"githubToken"`
+	GitHubAccounts              []githubapi.Account    `yaml:"githubAccounts" json:"githubAccounts"`
+	GitHubAccountConcurrency    uint                   `yaml:"githubAccountConcurrency" json:"githubAccountConcurrency"`
+	ConcurrencyNum              uint                   `yaml:"cocurrencyNum" json:"cocurrencyNum"`
+	ReleaseSizeLimit            int                    `yaml:"releaseSizeLimit" json:"releaseSizeLimit"`
+	ReleaseNumLimit             int                    `yaml:"releaseNumLimit" json:"releaseNumLimit"`
+	RetryMaxCount               int                    `yaml:"retryMaxCount" json:"retryMaxCount"`
+	RetryBaseDelay              DurationString         `yaml:"retryBaseDelay" json:"retryBaseDelay"`
+	SyncOverdueGrace            DurationString         `yaml:"syncOverdueGrace" json:"syncOverdueGrace"`
+	SyncStuckThreshold          DurationString         `yaml:"syncStuckThreshold" json:"syncStuckThreshold"`
+	GitHubAPIConcurrency        uint                   `yaml:"githubApiConcurrency" json:"githubApiConcurrency"`
+	GitHubMinRequestInterval    DurationString         `yaml:"githubMinRequestInterval" json:"githubMinRequestInterval"`
+	GitHubLowRemainingThreshold int                    `yaml:"githubLowRemainingThreshold" json:"githubLowRemainingThreshold"`
+	GitHubScheduleJitter        DurationString         `yaml:"githubScheduleJitter" json:"githubScheduleJitter"`
+	Server                      ServerSection          `yaml:"server" json:"server"`
 }
 
 // GetServerSection returns the `server:` section, applying defaults for unset
@@ -201,7 +201,17 @@ func ExportFrom(cfg *Config) (string, error) {
 	if cfg == nil {
 		return "", fmt.Errorf("config not initialized")
 	}
-	doc := ExportConfig{
+	doc := NewExportDocument(cfg, GetServerSection())
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal config: %w", err)
+	}
+	return string(out), nil
+}
+
+// NewExportDocument combines runtime and server settings without reading global state.
+func NewExportDocument(cfg *Config, server ServerSection) ExportConfig {
+	return ExportConfig{
 		Repository:                  cfg.Repository,
 		Storage:                     cfg.Storage,
 		GitHubToken:                 cfg.GitHubToken,
@@ -218,13 +228,8 @@ func ExportFrom(cfg *Config) (string, error) {
 		GitHubMinRequestInterval:    DurationString(cfg.GitHubMinRequestInterval),
 		GitHubLowRemainingThreshold: cfg.GitHubLowRemainingThreshold,
 		GitHubScheduleJitter:        DurationString(cfg.GitHubScheduleJitter),
-		Server:                      GetServerSection(),
+		Server:                      server,
 	}
-	out, err := yaml.Marshal(doc)
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal config: %w", err)
-	}
-	return string(out), nil
 }
 
 // Export returns the config document for the package-global config instance.

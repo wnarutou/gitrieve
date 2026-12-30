@@ -1118,11 +1118,220 @@ async function renderStorage() {
     $$('.btn-del-storage').forEach(b => b.addEventListener('click', () => deleteStorage(b.dataset.name)));
 }
 
-/* ---------------- Config: export / import / reload ---------------- */
+/* ---------------- Config: edit / export / import / reload ---------------- */
+
+const configGlobalFields = [
+    ['cocurrencyNum', '归档并发数', 'number'],
+    ['githubAccountConcurrency', '单 GitHub 账号并发数', 'number'],
+    ['githubApiConcurrency', 'GitHub API 并发数', 'number'],
+    ['githubMinRequestInterval', 'GitHub 最小请求间隔', 'text'],
+    ['githubLowRemainingThreshold', 'GitHub 限流剩余额度阈值', 'number'],
+    ['githubScheduleJitter', 'GitHub 调度抖动', 'text'],
+    ['retryMaxCount', '最大重试次数', 'number'],
+    ['retryBaseDelay', '重试基础间隔', 'text'],
+    ['syncOverdueGrace', '同步超期宽限时间', 'text'],
+    ['syncStuckThreshold', '同步卡住判定时间', 'text'],
+    ['releaseSizeLimit', 'Release 大小限制（字节）', 'number'],
+    ['releaseNumLimit', 'Release 数量限制', 'number'],
+];
+const configServerFields = [
+    ['host', '监听地址', 'text'], ['port', '端口', 'text'],
+    ['authEnabled', '启用认证', 'bool'], ['dbPath', '数据库路径', 'text'],
+    ['logRetentionMonths', '日志保留月数', 'number'],
+];
+const configRepositoryFields = [
+    ['cron', 'Cron（留空禁用排程）', 'text'],
+    ['storage', '存储后端（可多选，空选清除）', 'storage'],
+    ['allBranches', '分支', 'branch'],
+    ['depth', '克隆深度（0 为完整历史）', 'nonnegative'],
+    ['cloneBatchSize', 'cloneBatchSize（0 为禁用）', 'nonnegative'],
+    ['useCache', '使用缓存', 'bool'],
+    ['downloadReleases', '下载 Release', 'bool'],
+    ['downloadWiki', '下载 Wiki', 'bool'],
+    ['downloadDiscussion', '下载讨论', 'bool'],
+    ['downloadIssues', '下载 Issue', 'bool'],
+];
+
+function configControl([key, label, type], value, disabled = false) {
+    const attr = `data-setting="${key}" ${disabled ? 'disabled' : ''}`;
+    let control;
+    if (type === 'bool' || type === 'branch') {
+        const [off, on] = type === 'branch' ? ['默认分支', '全部分支'] : ['关闭', '开启'];
+        control = `<select ${attr}><option value="false">${off}</option><option value="true" ${value ? 'selected' : ''}>${on}</option></select>`;
+    } else if (type === 'storage') {
+        control = `<select ${attr} multiple></select>`;
+    } else {
+        const numeric = type === 'number' || type === 'nonnegative';
+        control = `<input ${attr} type="${numeric ? 'number' : 'text'}" value="${esc(value ?? (numeric ? 0 : ''))}"
+            ${numeric ? 'step="1" required' : ''} ${type === 'nonnegative' ? 'min="0"' : ''}>`;
+    }
+    return `<label class="field">${label}${control}</label>`;
+}
+
+function configToken(key, label, configured) {
+    return `<div>
+        <label class="field">${label}<input data-token="${key}" type="password" autocomplete="new-password"
+            placeholder="${configured ? '已配置，留空保留' : '未配置'}"></label>
+        <label class="checkbox"><input type="checkbox" data-clear-token="${key}">清除令牌</label>
+    </div>`;
+}
+
+function configSettingsRow(list, value = {}) {
+    const account = list === 'githubAccounts';
+    const name = account ? 'name' : 'Name';
+    const row = document.createElement('div');
+    row.className = 'config-settings-row';
+    row.innerHTML = `<label class="field">名称<input data-col="${name}" value="${esc(value[name])}" required></label>
+        ${account
+            ? '<label class="field">令牌<input data-col="token" type="password" autocomplete="new-password" placeholder="同名账号留空保留"></label>'
+            : `<label class="field">路径<input data-col="Path" value="${esc(value.Path)}" required></label>
+               <input data-col="Type" type="hidden" value="file">`}
+        <button type="button" class="btn btn-sm" data-remove-row>移除</button>`;
+    return row;
+}
+
+function collectConfigSettings(form, original) {
+    const settings = {}, server = {}, repositories = {};
+    const read = (root, fields, target, previous = {}) => {
+        for (const [key, , type] of fields) {
+            const el = $(`[data-setting="${key}"]`, root);
+            if (el.disabled) continue;
+            const value = type === 'bool' || type === 'branch' ? el.value === 'true'
+                : type === 'number' || type === 'nonnegative' ? el.valueAsNumber
+                : type === 'storage' ? Array.from(el.selectedOptions, option => option.value)
+                : el.value;
+            if (value !== previous[key]) target[key] = value;
+        }
+    };
+    read($('#config-globals', form), configGlobalFields, settings, original);
+    read($('#config-server', form), configServerFields, server, original.server);
+    read($('#config-bulk', form), configRepositoryFields, repositories);
+    for (const [key, target] of [['githubToken', settings], ['authToken', server]]) {
+        const input = $(`[data-token="${key}"]`, form);
+        if ($(`[data-clear-token="${key}"]`, form).checked) target[key] = '';
+        else if (input.value !== '') target[key] = input.value;
+    }
+    for (const key of ['storage', 'githubAccounts']) {
+        const rows = $$('.config-settings-row', $(`[data-settings-list="${key}"]`, form));
+        const values = rows.map(row => Object.fromEntries($$('[data-col]', row).map(el => [el.dataset.col, el.value])));
+        const previous = original[key] || [];
+        if (values.length !== previous.length || values.some((row, i) =>
+            Object.keys(row).some(col => row[col] !== previous[i][col]))) settings[key] = values;
+    }
+    if (Object.keys(server).length) settings.server = server;
+    return { settings, repositories };
+}
+
+async function loadConfigEditor(container, feedback = '') {
+    try {
+        const data = await api('/api/config/settings');
+        if (!container.isConnected) return;
+        const current = data.settings;
+        container.innerHTML = `<form id="config-settings-form">
+            <fieldset class="config-settings-fields">
+                <h4>批量修改（${esc(data.repositoryCount)} 个条目）</h4>
+                <p class="muted">覆盖所有现有仓库、用户、组织条目中勾选的字段。cloneBatchSize 大于 0 时需开启缓存，且克隆深度为 0。</p>
+                <div id="config-bulk" class="config-settings-grid">${configRepositoryFields.map(field => `
+                    <div class="config-bulk-field">
+                        <label class="checkbox"><input data-enable="${field[0]}" type="checkbox" aria-label="覆盖：${field[1]}" ${data.repositoryCount ? '' : 'disabled'}>覆盖</label>
+                        ${configControl(field, undefined, true)}
+                    </div>`).join('')}</div>
+                <h4>全局配置</h4>
+                <p class="muted">时间间隔示例：200ms、5s、30m；Release 限制设为负数表示不限，0 使用默认值。</p>
+                <div id="config-globals" class="config-settings-grid">
+                    ${configGlobalFields.map(field => configControl(field, current[field[0]])).join('')}
+                    ${configToken('githubToken', '全局 GitHub 令牌', data.githubTokenSet)}
+                </div>
+                <h4>存储后端（本地文件）</h4>
+                <p class="muted">重命名或移除存储时，如有条目仍引用原名称，请同时批量更新存储引用。</p>
+                <div data-settings-list="storage"></div><button type="button" class="btn btn-sm" data-add-row="storage">添加存储</button>
+                <h4>GitHub 账号池</h4>
+                <p class="muted">新增或重命名账号时填写令牌；同名账号留空保留，移除账号会一并删除其令牌。</p>
+                <div data-settings-list="githubAccounts"></div><button type="button" class="btn btn-sm" data-add-row="githubAccounts">添加账号</button>
+                <h4>Server 配置</h4>
+                <p class="muted">监听地址、端口、认证和数据库路径需重启 Server 生效；日志保留期在下次清理时生效。</p>
+                <div id="config-server" class="config-settings-grid">
+                    ${configServerFields.map(field => configControl(field, current.server[field[0]])).join('')}
+                    ${configToken('authToken', 'Server 认证令牌', data.authTokenSet)}
+                </div>
+                <div class="form-actions"><button type="submit" class="btn btn-primary">保存到配置文件</button></div>
+            </fieldset>
+            <div data-settings-status role="status">${feedback}</div>
+        </form>`;
+        const form = $('#config-settings-form', container);
+        const list = key => $(`[data-settings-list="${key}"]`, form);
+        for (const key of ['storage', 'githubAccounts']) {
+            for (const row of current[key] || []) list(key).append(configSettingsRow(key, row));
+        }
+        const storage = $('[data-setting="storage"]', form);
+        const syncStorageOptions = () => {
+            const selected = new Set(Array.from(storage.selectedOptions, option => option.value));
+            const names = new Set($$('[data-col="Name"]', list('storage')).map(input => input.value).filter(Boolean));
+            storage.replaceChildren(...Array.from(names, name => new Option(name, name, false, selected.has(name))));
+        };
+        syncStorageOptions();
+        list('storage').addEventListener('change', syncStorageOptions);
+        form.addEventListener('click', ev => {
+            if (ev.target.dataset.addRow) {
+                const key = ev.target.dataset.addRow;
+                const row = configSettingsRow(key);
+                list(key).append(row);
+                $('input', row).focus();
+            } else if (ev.target.hasAttribute('data-remove-row')) {
+                ev.target.closest('.config-settings-row').remove();
+                syncStorageOptions();
+            }
+        });
+        $$('[data-enable]', form).forEach(toggle => toggle.addEventListener('change', () => {
+            $(`[data-setting="${toggle.dataset.enable}"]`, form).disabled = !toggle.checked;
+        }));
+        $$('[data-clear-token]', form).forEach(toggle => toggle.addEventListener('change', () => {
+            $(`[data-token="${toggle.dataset.clearToken}"]`, form).disabled = toggle.checked;
+        }));
+        form.addEventListener('submit', async ev => {
+            ev.preventDefault();
+            const fields = $('fieldset', form), status = $('[data-settings-status]', form);
+            if (fields.disabled) return;
+            syncStorageOptions();
+            const patch = collectConfigSettings(form, current);
+            if (Object.keys(patch.repositories).length) {
+                if (!window.confirm(`将覆盖所有现有仓库、用户和组织条目（当前 ${data.repositoryCount} 个）中勾选的字段。确定保存？`)) return;
+            } else if (!Object.keys(patch.settings).length) {
+                status.textContent = '没有需要保存的改动。';
+                return;
+            }
+            fields.disabled = true;
+            status.textContent = '正在保存…';
+            try {
+                const result = await api('/api/config/settings', { method: 'PATCH', body: JSON.stringify(patch) });
+                if (!container.isConnected) return;
+                $('#config-export').value = '';
+                $('#config-preview').replaceChildren();
+                const saved = `配置已写入磁盘，修改了 ${result.repositoriesUpdated} 个条目。`;
+                const message = `<p>${esc(saved)}</p>` +
+                    (result.warnings || []).map(w => `<div class="alert warn">${esc(w)}</div>`).join('');
+                status.innerHTML = message;
+                await loadConfigEditor(container, message);
+            } catch (e) {
+                fields.disabled = false;
+                status.textContent = '保存失败：' + (e.errors?.length ? e.errors.join('；') : e.message);
+            }
+        });
+    } catch (e) {
+        if (!container.isConnected) return;
+        container.innerHTML = `${feedback}<p role="alert">无法加载编辑表单：${esc(e.message)}</p>
+            <button type="button" class="btn btn-sm">重试加载</button>`;
+        $('button', container).addEventListener('click', () => loadConfigEditor(container, feedback));
+    }
+}
 
 async function renderConfig() {
     $('#app').innerHTML = `
         <div class="page-header"><h2>Configuration</h2></div>
+        <div class="panel"><div class="panel-pad">
+            <h3>直接编辑配置</h3>
+            <div id="config-editor">正在加载…</div>
+        </div></div>
         <div class="panel"><div class="panel-pad">
             <h3>导出配置</h3>
             <textarea id="config-export" class="config-textarea" readonly placeholder="点击“刷新”加载当前配置…"></textarea>
@@ -1148,7 +1357,7 @@ async function renderConfig() {
             <p class="muted" style="margin-top:8px;">server 段的监听地址、认证和数据库路径改动需重启 server 生效；logRetentionMonths（日志保留月数）在下次清理时生效。daemon 排程需重启 daemon。修改 authEnabled/authToken 后若忘记令牌，可能无法访问本界面。</p>
         </div></div>`;
 
-    loadExport();
+    loadConfigEditor($('#config-editor'));
     $('#btn-config-copy').addEventListener('click', copyExport);
     $('#btn-config-download').addEventListener('click', downloadExport);
     $('#btn-config-export-refresh').addEventListener('click', loadExport);
@@ -1165,24 +1374,30 @@ async function renderConfig() {
 }
 
 async function loadExport() {
+    const box = $('#config-export');
     try {
         const data = await api('/api/config/export');
-        $('#config-export').value = (data && data.yaml) || '';
+        if (box?.isConnected) box.value = (data && data.yaml) || '';
+        return box?.isConnected ? box.value : '';
     } catch (e) {
         toast('导出配置失败: ' + e.message, true);
+        return '';
     }
 }
 
-function copyExport() {
-    const text = $('#config-export').value;
+async function copyExport() {
+    const text = $('#config-export').value || await loadExport();
     if (!text) return;
-    navigator.clipboard.writeText(text).then(
-        () => toast('配置已复制'),
-        () => toast('复制失败', true));
+    try {
+        await navigator.clipboard.writeText(text);
+        toast('配置已复制');
+    } catch {
+        toast('复制失败，请从导出框手动复制', true);
+    }
 }
 
-function downloadExport() {
-    const text = $('#config-export').value;
+async function downloadExport() {
+    const text = $('#config-export').value || await loadExport();
     if (!text) return;
     const blob = new Blob([text], { type: 'text/yaml' });
     const a = document.createElement('a');

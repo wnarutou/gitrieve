@@ -494,22 +494,25 @@ func saveSnapshotLocked(cfg *Config) error {
 	if cfg == nil {
 		cfg = &Config{}
 	}
-	// Update the viper config with current ins values
-	vp.Set("repository", cfg.Repository)
-	vp.Set("storage", cfg.Storage)
-	vp.Set("githubToken", cfg.GitHubToken)
-	vp.Set("githubAccounts", cfg.GitHubAccounts)
-	vp.Set("githubAccountConcurrency", cfg.GitHubAccountConcurrency)
-	vp.Set("cocurrencyNum", cfg.ConcurrencyNum)
-	vp.Set("releaseSizeLimit", cfg.ReleaseSizeLimit)
-	vp.Set("releaseNumLimit", cfg.ReleaseNumLimit)
-	vp.Set("retryMaxCount", cfg.RetryMaxCount)
-	vp.Set("retryBaseDelay", cfg.RetryBaseDelay)
-	vp.Set("syncOverdueGrace", cfg.SyncOverdueGrace)
-	vp.Set("syncStuckThreshold", cfg.SyncStuckThreshold)
-	vp.Set("githubApiConcurrency", cfg.GitHubAPIConcurrency)
-	vp.Set("githubMinRequestInterval", cfg.GitHubMinRequestInterval)
-	vp.Set("githubLowRemainingThreshold", cfg.GitHubLowRemainingThreshold)
-	vp.Set("githubScheduleJitter", cfg.GitHubScheduleJitter)
+	setSnapshotValues(vp, cfg)
 	return vp.WriteConfig()
+}
+
+func setSnapshotValues(v *viper.Viper, cfg *Config) {
+	v.Set("repository", cfg.Repository)
+	v.Set("storage", cfg.Storage)
+	v.Set("githubToken", cfg.GitHubToken)
+	v.Set("githubAccounts", cfg.GitHubAccounts)
+	v.Set("githubAccountConcurrency", cfg.GitHubAccountConcurrency)
+	v.Set("cocurrencyNum", cfg.ConcurrencyNum)
+	v.Set("releaseSizeLimit", cfg.ReleaseSizeLimit)
+	v.Set("releaseNumLimit", cfg.ReleaseNumLimit)
+	v.Set("retryMaxCount", cfg.RetryMaxCount)
+	v.Set("retryBaseDelay", cfg.RetryBaseDelay)
+	v.Set("syncOverdueGrace", cfg.SyncOverdueGrace)
+	v.Set("syncStuckThreshold", cfg.SyncStuckThreshold)
+	v.Set("githubApiConcurrency", cfg.GitHubAPIConcurrency)
+	v.Set("githubMinRequestInterval", cfg.GitHubMinRequestInterval)
+	v.Set("githubLowRemainingThreshold", cfg.GitHubLowRemainingThreshold)
+	v.Set("githubScheduleJitter", cfg.GitHubScheduleJitter)
 }

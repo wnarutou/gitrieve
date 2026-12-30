@@ -137,6 +137,55 @@ function maintenanceHarness(responses) {
     return {context, controls, requests, timers};
 }
 
+test('config editor submits only changed settings and opted-in bulk fields', () => {
+    const { context } = maintenanceHarness([]);
+    vm.runInContext(`
+        var globals = Object.fromEntries(configGlobalFields.map(([key, , type]) =>
+            [key, type === 'text' ? '5s' : 3]));
+        var server = { host: '<host>', port: '8080', authEnabled: true, dbPath: 'test.db', logRetentionMonths: 2 };
+        var original = {
+            ...globals, server,
+            storage: [{ Name: 'archive', Type: 'file', Path: './backup' }],
+            githubAccounts: [{ name: 'existing', token: '' }],
+        };
+        var bulk = { cron: '', storage: [], allBranches: false, depth: 0, downloadWiki: true };
+        var fieldRoot = (values, edited = {}) => ({
+            querySelector(selector) {
+                const key = selector.split('"')[1];
+                const value = edited[key] ?? values[key];
+                return { disabled: value === undefined, value: String(value), valueAsNumber: Number(value),
+                    selectedOptions: Array.isArray(value) ? value.map(v => ({value: v})) : [] };
+            },
+        });
+        var listRoot = rows => ({
+            querySelectorAll: () => rows.map(row => ({
+                querySelectorAll: () => Object.entries(row).map(([col, value]) => ({ dataset: { col }, value })),
+            })),
+        });
+        var nodes = {
+            '#config-globals': fieldRoot(globals, { retryBaseDelay: '750ms' }),
+            '#config-server': fieldRoot(server, { authEnabled: false }),
+            '#config-bulk': fieldRoot(bulk),
+            '[data-settings-list="storage"]': listRoot([{ Name: 'archive', Path: './backup', Type: 'file' }]),
+            '[data-settings-list="githubAccounts"]': listRoot([{ name: 'existing', token: '' }]),
+            '[data-token="githubToken"]': { value: '' },
+            '[data-token="authToken"]': { value: '' },
+            '[data-clear-token="githubToken"]': { checked: false },
+            '[data-clear-token="authToken"]': { checked: true },
+        };
+        var form = { querySelector: selector => nodes[selector] };
+    `, context);
+    const patch = JSON.parse(vm.runInContext('JSON.stringify(collectConfigSettings(form, original))', context));
+    assert.deepEqual(patch, {
+        settings: { retryBaseDelay: '750ms', server: { authEnabled: false, authToken: '' } },
+        repositories: { cron: '', storage: [], allBranches: false, depth: 0, downloadWiki: true },
+    });
+    const branches = vm.runInContext('configControl(configRepositoryFields[2], false, true)', context);
+    assert.match(branches, /默认分支.*全部分支/);
+    assert.match(branches, /<select[^>]+disabled/);
+    assert.match(vm.runInContext("configControl(configServerFields[0], server.host)", context), /&lt;host&gt;/);
+});
+
 test('maintenance readiness waits for drain and never reloads repositories', async () => {
     const h = maintenanceHarness([
         {enabled:true, ready:false, running:2, pending:1, preparing:1},

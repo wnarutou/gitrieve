@@ -18,8 +18,8 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      # config file — modify the left side to point at your config.yaml
-      - ./config/example.config.yaml:/root/config.yaml
+      # Mount the directory so the Web UI can atomically replace the config file.
+      - ./config:/app/config
       # archive output directory — the in-container path must match the
       # `path:` configured under storage in config.yaml (e.g. /app/repo)
       - ./repo:/app/repo
@@ -35,9 +35,9 @@ services:
       - ./.gitrieve:/app/.gitrieve
     # Run the server, reading config from the mounted path.
     # The web assets (templates/static) are baked into the image under /app/web.
-    command: ["-c", "/root/config.yaml", "server"]
+    command: ["-c", "/app/config/example.config.yaml", "server"]
     # Alternative commands:
     #   archive all repositories defined in configuration:
-    #   command: ["-c", "/root/config.yaml", "run"]
+    #   command: ["-c", "/app/config/example.config.yaml", "run"]
     #   run cron schedules without the Web UI/API:
-    #   command: ["-c", "/root/config.yaml", "daemon"]
+    #   command: ["-c", "/app/config/example.config.yaml", "daemon"]

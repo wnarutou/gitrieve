@@ -147,6 +147,8 @@ func (s *Server) setupRoutes(cfg *config.Config) {
 	apiGroup.PUT("/api/storage/:id", api.UpdateStorage)
 	apiGroup.DELETE("/api/storage/:id", api.DeleteStorage)
 	apiGroup.GET("/api/config/export", api.ExportConfig)
+	apiGroup.GET("/api/config/settings", api.GetSettings)
+	apiGroup.PATCH("/api/config/settings", api.SaveSettings)
 	apiGroup.POST("/api/config/import/preview", api.PreviewImport)
 	apiGroup.POST("/api/config/import", api.ApplyImport)
 	apiGroup.POST("/api/config/reload", api.ReloadConfig)
